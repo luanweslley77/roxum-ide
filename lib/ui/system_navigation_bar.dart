@@ -128,10 +128,23 @@ class _SystemNavigationBarInsetState extends State<SystemNavigationBarInset> {
         // the reveal from moving the interface; taps and downward drags are
         // left to the content. Upward drags that start inside the band are
         // deliberately not delivered to the content either.
-        final edgeHeight = math.max(
+        //
+        // With gesture navigation the system also uses the left and right
+        // edges for the back gesture, so inward horizontal drags starting
+        // there are claimed in the same way. Those bands are only added when
+        // the system reports a side gesture inset; with three button
+        // navigation horizontal swipes from the edge keep working.
+        final insets = MediaQuery.systemGestureInsetsOf(context);
+        final bottomEdgeHeight = math.max(
           _minimumBottomEdgeHeight,
-          MediaQuery.systemGestureInsetsOf(context).bottom,
+          insets.bottom,
         );
+        final leftEdgeWidth = insets.left > 0
+            ? math.max(_minimumSideEdgeWidth, insets.left)
+            : 0.0;
+        final rightEdgeWidth = insets.right > 0
+            ? math.max(_minimumSideEdgeWidth, insets.right)
+            : 0.0;
         return Stack(
           fit: StackFit.expand,
           children: [
@@ -141,8 +154,26 @@ class _SystemNavigationBarInsetState extends State<SystemNavigationBarInset> {
                 left: 0,
                 right: 0,
                 bottom: 0,
-                height: edgeHeight,
-                child: const _EdgeDragBlocker(),
+                height: bottomEdgeHeight,
+                child: const _EdgeDragBlocker(
+                  gesture: _EdgeGesture.bottomReveal,
+                ),
+              ),
+            if (leftEdgeWidth > 0)
+              Positioned(
+                top: 0,
+                bottom: 0,
+                left: 0,
+                width: leftEdgeWidth,
+                child: const _EdgeDragBlocker(gesture: _EdgeGesture.leftBack),
+              ),
+            if (rightEdgeWidth > 0)
+              Positioned(
+                top: 0,
+                bottom: 0,
+                right: 0,
+                width: rightEdgeWidth,
+                child: const _EdgeDragBlocker(gesture: _EdgeGesture.rightBack),
               ),
           ],
         );
@@ -157,33 +188,68 @@ class _SystemNavigationBarInsetState extends State<SystemNavigationBarInset> {
 /// gesture inset use that value instead.
 const double _minimumBottomEdgeHeight = 24;
 
+/// Minimum width of the left and right edge bands. They are only used when the
+/// system reports a side gesture inset, which happens with gesture navigation.
+const double _minimumSideEdgeWidth = 24;
+
+/// The system edge gesture a blocker claims.
+enum _EdgeGesture { bottomReveal, leftBack, rightBack }
+
 class _EdgeDragBlocker extends StatelessWidget {
-  const _EdgeDragBlocker();
+  const _EdgeDragBlocker({required this.gesture});
+
+  final _EdgeGesture gesture;
 
   @override
   Widget build(BuildContext context) {
     final settings = MediaQuery.maybeGestureSettingsOf(context);
+    final gestures = switch (gesture) {
+      _EdgeGesture.bottomReveal => _upwardDragGestures(settings),
+      _EdgeGesture.leftBack => _horizontalDragGestures(settings, right: true),
+      _EdgeGesture.rightBack => _horizontalDragGestures(settings, right: false),
+    };
     return RawGestureDetector(
       behavior: HitTestBehavior.translucent,
       excludeFromSemantics: true,
-      gestures: <Type, GestureRecognizerFactory>{
-        _UpwardDragGestureRecognizer:
-            GestureRecognizerFactoryWithHandlers<_UpwardDragGestureRecognizer>(
-          () => _UpwardDragGestureRecognizer(),
-          (instance) => instance
-            ..gestureSettings = settings
-            ..onStart = (_) {},
-        ),
-      },
+      gestures: gestures,
       child: const SizedBox.expand(),
     );
   }
 }
 
+Map<Type, GestureRecognizerFactory> _upwardDragGestures(
+  DeviceGestureSettings? settings,
+) {
+  return <Type, GestureRecognizerFactory>{
+    _UpwardDragGestureRecognizer:
+        GestureRecognizerFactoryWithHandlers<_UpwardDragGestureRecognizer>(
+      () => _UpwardDragGestureRecognizer(),
+      (instance) => instance
+        ..gestureSettings = settings
+        ..onStart = (_) {},
+    ),
+  };
+}
+
+Map<Type, GestureRecognizerFactory> _horizontalDragGestures(
+  DeviceGestureSettings? settings, {
+  required bool right,
+}) {
+  return <Type, GestureRecognizerFactory>{
+    _DirectionalHorizontalDragGestureRecognizer:
+        GestureRecognizerFactoryWithHandlers<
+            _DirectionalHorizontalDragGestureRecognizer>(
+      () => _DirectionalHorizontalDragGestureRecognizer(right: right),
+      (instance) => instance
+        ..gestureSettings = settings
+        ..onStart = (_) {},
+    ),
+  };
+}
+
 /// A vertical drag that only wins the arena when the pointer moves towards the
-/// top of the screen. The bottom edge swipe that reveals the navigation bar is
-/// upward, so downward drags that start near the bottom keep scrolling the
-/// content as usual.
+/// top of the screen, which is the direction of the swipe that reveals the
+/// hidden navigation bar.
 class _UpwardDragGestureRecognizer extends VerticalDragGestureRecognizer {
   @override
   bool hasSufficientGlobalDistanceToAccept(
@@ -191,6 +257,29 @@ class _UpwardDragGestureRecognizer extends VerticalDragGestureRecognizer {
     double? deviceTouchSlop,
   ) {
     if (globalDistanceMoved >= 0) return false;
+    return super.hasSufficientGlobalDistanceToAccept(
+      pointerDeviceKind,
+      deviceTouchSlop,
+    );
+  }
+}
+
+/// A horizontal drag that only wins the arena when the pointer moves towards
+/// the requested side.
+class _DirectionalHorizontalDragGestureRecognizer
+    extends HorizontalDragGestureRecognizer {
+  _DirectionalHorizontalDragGestureRecognizer({required this.right});
+
+  final bool right;
+
+  @override
+  bool hasSufficientGlobalDistanceToAccept(
+    PointerDeviceKind pointerDeviceKind,
+    double? deviceTouchSlop,
+  ) {
+    if (right ? globalDistanceMoved <= 0 : globalDistanceMoved >= 0) {
+      return false;
+    }
     return super.hasSufficientGlobalDistanceToAccept(
       pointerDeviceKind,
       deviceTouchSlop,
