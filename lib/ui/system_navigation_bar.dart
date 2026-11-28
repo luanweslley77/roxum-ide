@@ -116,11 +116,25 @@ class _SystemNavigationBarInsetState extends State<SystemNavigationBarInset> {
         // the bar to its normal timeout. Keeping this wrapper in always mode
         // avoids re-inflating the navigator when switching between always and
         // overlay.
+        //
+        // The non transient system bar behavior used by push also reports the
+        // bar inset while the bar is visible. Overlay keeps the content edge
+        // to edge by clearing that bottom inset, so the bar slides over the
+        // interface instead of moving it, while the app can hide the bar
+        // reliably on an empty tap.
+        final media = MediaQuery.of(context);
         final content = mode == NavigationBarMode.push
             ? _PushContentInset(child: child!)
             : _HideBarOnEmptyTap(
                 enabled: mode != NavigationBarMode.always,
-                child: child!,
+                child: MediaQuery(
+                  data: mode == NavigationBarMode.overlay
+                      ? media.copyWith(
+                          padding: media.padding.copyWith(bottom: 0),
+                        )
+                      : media,
+                  child: child!,
+                ),
               );
         // The swipe that reveals the hidden bar starts in the bottom edge
         // gesture area and is also delivered to the app, which would scroll

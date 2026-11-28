@@ -115,11 +115,14 @@ class MainActivity : FlutterActivity() {
     /**
      * Keeps the status bar visible and preserves the edge-to-edge layout.
      * Overlay and push keep the navigation bar hidden until the user swipes it
-     * in from the bottom edge; push additionally reports its inset so the
-     * interface moves up while it is visible. Always leaves the bar on screen,
-     * and the keyboard option leaves it on screen while the user is typing.
-     * WindowInsetsControllerCompat maps this to the platform controller on
-     * Android 11+ and to the equivalent legacy flags on older versions.
+     * in from the bottom edge, then the app hides it again. Overlay does not
+     * make room for it; push reports the inset so the interface moves up while
+     * it is visible. Always leaves the bar on screen, and the keyboard option
+     * leaves it on screen while the user is typing. Both hidden modes use the
+     * non transient swipe behavior so the app can hide the bar reliably on
+     * every Android skin. WindowInsetsControllerCompat maps this to the
+     * platform controller on Android 11+ and to the equivalent legacy flags on
+     * older versions.
      */
     @Suppress("DEPRECATION")
     private fun applySystemBars() {
@@ -130,17 +133,7 @@ class MainActivity : FlutterActivity() {
         controller.show(WindowInsetsCompat.Type.statusBars())
         controller.systemBarsBehavior = when (navigationBarMode) {
             "always" -> WindowInsetsControllerCompat.BEHAVIOR_DEFAULT
-            "push" -> {
-                // The bar stays visible until the app hides it again, and the
-                // inset it reports lets the interface make room for it.
-                WindowInsetsControllerCompat.BEHAVIOR_SHOW_BARS_BY_SWIPE
-            }
-            else -> {
-                // Transient behavior reveals the bar only for an intentional
-                // swipe from the screen edge; ordinary content scrolls and taps
-                // stay in the app and must not bring the navigation bar back.
-                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-            }
+            else -> WindowInsetsControllerCompat.BEHAVIOR_SHOW_BARS_BY_SWIPE
         }
         val showNavigationBar = navigationBarMode == "always" ||
             (keepNavigationBarWithKeyboard && keyboardVisible)
