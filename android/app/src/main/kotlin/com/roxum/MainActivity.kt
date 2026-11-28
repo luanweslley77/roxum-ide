@@ -8,6 +8,8 @@ import android.content.res.Configuration
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.OpenableColumns
 import android.util.Log
 import androidx.annotation.NonNull
@@ -19,13 +21,18 @@ import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
 import android.graphics.Color
+import android.graphics.Rect
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
+import android.webkit.WebView
 import org.json.JSONObject
 import java.io.File
 import java.io.InputStream
@@ -34,6 +41,7 @@ import java.io.OutputStream
 import java.util.Collections
 import java.util.concurrent.atomic.AtomicLong
 import com.google.android.play.core.splitcompat.SplitCompat
+import kotlin.math.abs
 
 class MainActivity : FlutterActivity() {
     private val TAG = "MainActivity"
@@ -48,6 +56,15 @@ class MainActivity : FlutterActivity() {
     private var navigationBarMode = "overlay"
     private var keepNavigationBarWithKeyboard = false
     private var keyboardVisible = false
+
+    private val overlayHideDelayMs = 3000L
+    private val hideHandler = Handler(Looper.getMainLooper())
+    private val hideRunnable = Runnable { hideNavigationBarNow() }
+    private var touchDownX = 0f
+    private var touchDownY = 0f
+    private var touchDownTime = 0L
+    private var touchDownWebView: WebView? = null
+    private var trackedGesture = false
 
     private var pendingSafResult: MethodChannel.Result? = null
     private var pfdEventSink: EventChannel.EventSink? = null
@@ -134,6 +151,95 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    private fun hideNavigationBarNow() {
+        if (!systemBarsConfigured ||
+            navigationBarMode == "always" ||
+            (keepNavigationBarWithKeyboard && keyboardVisible)
+        ) {
+            return
+        }
+        WindowCompat.getInsetsController(window, window.decorView)
+            .hide(WindowInsetsCompat.Type.navigationBars())
+    }
+
+    /**
+     * Taps inside a platform view such as the embedded WebView are consumed by
+     * the Android view and never reach the Flutter gesture arena, so the Dart
+     * empty-tap detector cannot see them. In overlay mode this observer hides
+     * the transient navigation bar on those taps as well: an empty WebView
+     * area hides it immediately, while a tap on a link or field gets the same
+     * three second delay as the regular auto hide.
+     */
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        val canHide = systemBarsConfigured &&
+            navigationBarMode != "always" &&
+            !(keepNavigationBarWithKeyboard && keyboardVisible)
+
+        if (canHide && event.actionMasked == MotionEvent.ACTION_DOWN) {
+            hideHandler.removeCallbacks(hideRunnable)
+            touchDownX = event.rawX
+            touchDownY = event.rawY
+            touchDownTime = event.eventTime
+            touchDownWebView = findWebViewAt(event.rawX, event.rawY)
+            trackedGesture = true
+        }
+
+        val handled = super.dispatchTouchEvent(event)
+
+        if (trackedGesture && event.actionMasked == MotionEvent.ACTION_UP) {
+            val touchSlop = ViewConfiguration.get(this).scaledTouchSlop
+            val isTap = abs(event.rawX - touchDownX) <= touchSlop &&
+                abs(event.rawY - touchDownY) <= touchSlop &&
+                event.eventTime - touchDownTime <=
+                ViewConfiguration.getLongPressTimeout().toLong()
+            if (isTap) {
+                val webView = touchDownWebView
+                if (webView != null &&
+                    webView.hitTestResult.type == WebView.HitTestResult.UNKNOWN_TYPE
+                ) {
+                    hideNavigationBarNow()
+                }
+            }
+            // Re-arm the fallback for every gesture end, including scrolls and
+            // the swipe that reveals the bar, so the overlay bar cannot stay
+            // on screen indefinitely on devices that do not self hide it.
+            if (navigationBarMode == "overlay") {
+                hideHandler.removeCallbacks(hideRunnable)
+                hideHandler.postDelayed(hideRunnable, overlayHideDelayMs)
+            }
+            trackedGesture = false
+            touchDownWebView = null
+        } else if (event.actionMasked == MotionEvent.ACTION_CANCEL) {
+            trackedGesture = false
+            touchDownWebView = null
+        }
+
+        return handled
+    }
+
+    private fun findWebViewAt(x: Float, y: Float): WebView? {
+        val location = IntArray(2)
+        window.decorView.getLocationOnScreen(location)
+        return findWebViewAt(
+            window.decorView,
+            (x - location[0]).toInt(),
+            (y - location[1]).toInt(),
+        )
+    }
+
+    private fun findWebViewAt(view: View, x: Int, y: Int): WebView? {
+        if (view.visibility != View.VISIBLE) return null
+        val rect = Rect()
+        if (!view.getGlobalVisibleRect(rect) || !rect.contains(x, y)) return null
+        if (view is WebView) return view
+        if (view is ViewGroup) {
+            for (index in view.childCount - 1 downTo 0) {
+                findWebViewAt(view.getChildAt(index), x, y)?.let { return it }
+            }
+        }
+        return null
+    }
+
     override fun configureFlutterEngine(@NonNull flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
 
@@ -180,13 +286,7 @@ class MainActivity : FlutterActivity() {
                     result.success(null)
                 }
                 "hideNavigationBar" -> {
-                    if (systemBarsConfigured &&
-                        navigationBarMode != "always" &&
-                        !(keepNavigationBarWithKeyboard && keyboardVisible)
-                    ) {
-                        WindowCompat.getInsetsController(window, window.decorView)
-                            .hide(WindowInsetsCompat.Type.navigationBars())
-                    }
+                    hideNavigationBarNow()
                     result.success(null)
                 }
                 else -> result.notImplemented()
@@ -337,6 +437,7 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        hideHandler.removeCallbacks(hideRunnable)
         splitInstallService.unregisterListener()
         pfdEventSink = null
         super.onDestroy()
