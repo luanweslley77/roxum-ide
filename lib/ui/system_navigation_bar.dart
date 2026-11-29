@@ -135,21 +135,20 @@ class _SystemNavigationBarInsetState extends State<SystemNavigationBarInset> {
       valueListenable: SystemNavigationBar.mode,
       builder: (context, mode, child) {
         // The bar cannot be hidden in always mode, so there is nothing to do
-        // on a tap there. In the other modes an empty tap hides a revealed
-        // bar, while a tap on a control is handled by that control and leaves
-        // the bar to its normal timeout. Keeping this wrapper in always mode
-        // avoids re-inflating the navigator when switching between always and
-        // overlay.
+        // on a tap there. In the other modes any touch on the app hides a
+        // revealed bar right away; taps that landed on a control still reach
+        // that control because the listener does not claim the pointer.
+        // Keeping this wrapper in always mode avoids re-inflating the navigator
+        // when switching between always and overlay.
         //
         // The non transient system bar behavior used by push also reports the
         // bar inset while the bar is visible. Overlay keeps the content edge
         // to edge by clearing that bottom inset, so the bar slides over the
-        // interface instead of moving it, while the app can hide the bar
-        // reliably on an empty tap.
+        // interface instead of moving it.
         final media = MediaQuery.of(context);
         final content = mode == NavigationBarMode.push
             ? _PushContentInset(child: child!)
-            : _HideBarOnEmptyTap(
+            : _HideBarOnTouch(
                 enabled: mode != NavigationBarMode.always,
                 child: MediaQuery(
                   data: mode == NavigationBarMode.overlay
@@ -225,6 +224,11 @@ class _SystemNavigationBarInsetState extends State<SystemNavigationBarInset> {
 /// that reveals a hidden navigation bar. Devices that report a larger system
 /// gesture inset use that value instead.
 const double _minimumBottomEdgeHeight = 24;
+
+/// Height of the band at the bottom of the screen that belongs to the system
+/// navigation bar. Touches there are left to the system instead of hiding the
+/// bar from the app.
+const double _minimumBottomBarTouchHeight = 48;
 
 /// Minimum width of the left and right edge bands. They are only used when the
 /// system reports a side gesture inset, which happens with gesture navigation.
@@ -383,10 +387,9 @@ class _PushContentInsetState extends State<_PushContentInset> {
     unawaited(SystemNavigationBar.hide());
   }
 
-  /// The gesture arena only hands a tap to this detector when no descendant
-  /// control claimed it. Empty taps hide the bar right away; taps that reached
-  /// a button, tile or field are left to the normal auto hide timeout.
-  void _hideBarOnEmptyTap() {
+  /// Any touch hides a revealed bar right away. The listener does not claim
+  /// the pointer, so the control underneath still receives the tap.
+  void _hideBarOnTouch() {
     if (!_barVisible) return;
     _autoHideTimer?.cancel();
     _autoHideTimer = null;
@@ -403,8 +406,8 @@ class _PushContentInsetState extends State<_PushContentInset> {
   @override
   Widget build(BuildContext context) {
     final media = MediaQuery.of(context);
-    return _HideBarOnEmptyTap(
-      onEmptyTap: _hideBarOnEmptyTap,
+    return _HideBarOnTouch(
+      onTouch: _hideBarOnTouch,
       child: TweenAnimationBuilder<double>(
         tween: Tween<double>(end: _targetInset),
         duration: _animationDuration,
@@ -423,19 +426,21 @@ class _PushContentInsetState extends State<_PushContentInset> {
   }
 }
 
-/// Hides a revealed navigation bar on taps that no control handled. The bar is
-/// transient in overlay mode, so the app cannot tell from the insets whether it
-/// is on screen; hiding an already hidden bar is a no-op. Push mode passes
-/// [onEmptyTap] so it can also cancel its auto hide timer.
-class _HideBarOnEmptyTap extends StatelessWidget {
-  const _HideBarOnEmptyTap({
+/// Hides a revealed navigation bar on any touch above the system bar area. The
+/// listener does not claim the pointer, so the control underneath still
+/// receives the tap. Touches in the bottom edge band are ignored because they
+/// belong to the swipe that reveals the bar or to the bar window itself.
+/// Hiding an already hidden bar is a no-op; push mode passes [onTouch] so it
+/// can also cancel its auto hide timer.
+class _HideBarOnTouch extends StatelessWidget {
+  const _HideBarOnTouch({
     required this.child,
-    this.onEmptyTap,
+    this.onTouch,
     this.enabled = true,
   });
 
   final Widget child;
-  final VoidCallback? onEmptyTap;
+  final VoidCallback? onTouch;
   final bool enabled;
 
   static void _hideBar() {
@@ -444,10 +449,19 @@ class _HideBarOnEmptyTap extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return GestureDetector(
+    final media = MediaQuery.of(context);
+    final bottomGuard = math.max(
+      _minimumBottomBarTouchHeight,
+      math.max(media.padding.bottom, media.systemGestureInsets.bottom),
+    );
+    return Listener(
       behavior: HitTestBehavior.translucent,
-      excludeFromSemantics: true,
-      onTap: enabled ? (onEmptyTap ?? _hideBar) : null,
+      onPointerDown: enabled
+          ? (event) {
+              if (event.position.dy >= media.size.height - bottomGuard) return;
+              (onTouch ?? _hideBar)();
+            }
+          : null,
       child: child,
     );
   }

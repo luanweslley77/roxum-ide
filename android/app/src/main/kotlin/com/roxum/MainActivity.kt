@@ -7,14 +7,16 @@ import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.OpenableColumns
-import android.util.Log
 import androidx.annotation.NonNull
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsAnimationControlListenerCompat
+import androidx.core.view.WindowInsetsAnimationControllerCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.documentfile.provider.DocumentFile
@@ -45,7 +47,6 @@ import com.google.android.play.core.splitcompat.SplitCompat
 import kotlin.math.abs
 
 class MainActivity : FlutterActivity() {
-    private val TAG = "MainActivity"
     private val CORE_CHANNEL = "com.roxum"
     private val SAF_CHANNEL = "roxum/saf"
     private val PFD_CHANNEL = "roxum/pfd"
@@ -123,12 +124,12 @@ class MainActivity : FlutterActivity() {
      * in from the bottom edge, then the app hides it again. Overlay does not
      * make room for it; push reports the inset so the interface moves up while
      * it is visible. Always leaves the bar on screen, and the keyboard option
-     * leaves it on screen while the user is typing. Push uses the non
-     * transient swipe behavior so the bar reports its inset and the interface
-     * moves up while it is visible; overlay uses the transient behavior so the
-     * system hides the bar on a touch. WindowInsetsControllerCompat maps this
-     * to the platform controller on Android 11+ and to the equivalent legacy
-     * flags on older versions.
+     * leaves it on screen while the user is typing. Both hidden modes use the
+     * non transient swipe behavior so the app can hide the bar reliably on
+     * every Android skin; transient bars are ignored by some vendor builds and
+     * also bring back a system scrim behind the buttons. WindowInsetsControllerCompat
+     * maps this to the platform controller on Android 11+ and to the equivalent
+     * legacy flags on older versions.
      */
     @Suppress("DEPRECATION")
     private fun applySystemBars() {
@@ -139,15 +140,68 @@ class MainActivity : FlutterActivity() {
         controller.show(WindowInsetsCompat.Type.statusBars())
         controller.systemBarsBehavior = when (navigationBarMode) {
             "always" -> WindowInsetsControllerCompat.BEHAVIOR_DEFAULT
-            "push" -> WindowInsetsControllerCompat.BEHAVIOR_SHOW_BARS_BY_SWIPE
-            else -> WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            else -> WindowInsetsControllerCompat.BEHAVIOR_SHOW_BARS_BY_SWIPE
         }
         val showNavigationBar = navigationBarMode == "always" ||
             (keepNavigationBarWithKeyboard && keyboardVisible)
         if (showNavigationBar) {
-            controller.show(WindowInsetsCompat.Type.navigationBars())
+            setNavigationBarVisible(true)
         } else {
-            controller.hide(WindowInsetsCompat.Type.navigationBars())
+            setNavigationBarVisible(false)
+        }
+    }
+
+    /**
+     * Shows or hides the navigation bar without the long fade that some vendor
+     * builds use for the default hide animation. The insets controller can
+     * hand the animation to the app; finishing it immediately applies the end
+     * state in the same frame. Older versions keep the regular show/hide path.
+     */
+    private fun setNavigationBarVisible(visible: Boolean) {
+        val insets = ViewCompat.getRootWindowInsets(window.decorView)
+        val currentlyVisible = insets
+            ?.isVisible(WindowInsetsCompat.Type.navigationBars())
+        if (currentlyVisible == visible) return
+
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
+        val fallback = {
+            if (visible) {
+                controller.show(WindowInsetsCompat.Type.navigationBars())
+            } else {
+                controller.hide(WindowInsetsCompat.Type.navigationBars())
+            }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try {
+                controller.controlWindowInsetsAnimation(
+                    WindowInsetsCompat.Type.navigationBars(),
+                    0L,
+                    null,
+                    null,
+                    object : WindowInsetsAnimationControlListenerCompat {
+                        override fun onReady(
+                            controller: WindowInsetsAnimationControllerCompat,
+                            types: Int,
+                        ) {
+                            controller.finish(visible)
+                        }
+
+                        override fun onFinished(
+                            controller: WindowInsetsAnimationControllerCompat,
+                        ) = Unit
+
+                        override fun onCancelled(
+                            controller: WindowInsetsAnimationControllerCompat?,
+                        ) {
+                            fallback()
+                        }
+                    },
+                )
+            } catch (_: Exception) {
+                fallback()
+            }
+        } else {
+            fallback()
         }
     }
 
@@ -158,8 +212,7 @@ class MainActivity : FlutterActivity() {
         ) {
             return
         }
-        WindowCompat.getInsetsController(window, window.decorView)
-            .hide(WindowInsetsCompat.Type.navigationBars())
+        setNavigationBarVisible(false)
         systemUiChannel?.invokeMethod("navigationBarInset", 0.0)
     }
 
@@ -179,9 +232,10 @@ class MainActivity : FlutterActivity() {
                 ?.getInsetsIgnoringVisibility(WindowInsetsCompat.Type.navigationBars())
                 ?.bottom ?: 0
         }
+        val insetDp = insetPx / resources.displayMetrics.density
         systemUiChannel?.invokeMethod(
             "navigationBarInset",
-            insetPx / resources.displayMetrics.density,
+            insetDp,
         )
     }
 
