@@ -1,3 +1,4 @@
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:re_highlight/styles/all.dart';
 import 'package:font_awesome_flutter/font_awesome_flutter.dart';
@@ -729,8 +730,32 @@ TerminalThemePreset terminalThemePresetById(String? id) {
   }
   return terminalThemePresets[defaultTerminalThemeId]!;
 }
-const appBarDark = AppBarTheme(backgroundColor: Color(0xff181818),iconTheme: IconThemeData(color: Colors.grey, size: 32));
-const appBarLight = AppBarTheme(backgroundColor: Color.fromARGB(255, 243, 242, 242),iconTheme: IconThemeData(color: Color.fromARGB(255, 25, 25, 25), size: 32));
+const appBarDark = AppBarTheme(
+  backgroundColor: Color(0xff181818),
+  iconTheme: IconThemeData(color: Colors.grey, size: 32),
+  systemOverlayStyle: SystemUiOverlayStyle(
+    statusBarColor: Colors.transparent,
+    statusBarIconBrightness: Brightness.light,
+    statusBarBrightness: Brightness.dark,
+    systemNavigationBarColor: Colors.transparent,
+    systemNavigationBarDividerColor: Colors.transparent,
+    systemNavigationBarIconBrightness: Brightness.light,
+    systemNavigationBarContrastEnforced: false,
+  ),
+);
+const appBarLight = AppBarTheme(
+  backgroundColor: Color.fromARGB(255, 243, 242, 242),
+  iconTheme: IconThemeData(color: Color.fromARGB(255, 25, 25, 25), size: 32),
+  systemOverlayStyle: SystemUiOverlayStyle(
+    statusBarColor: Colors.transparent,
+    statusBarIconBrightness: Brightness.dark,
+    statusBarBrightness: Brightness.light,
+    systemNavigationBarColor: Colors.transparent,
+    systemNavigationBarDividerColor: Colors.transparent,
+    systemNavigationBarIconBrightness: Brightness.dark,
+    systemNavigationBarContrastEnforced: false,
+  ),
+);
 const darkTileTheme = ListTileThemeData(
   titleTextStyle: TextStyle(color: Colors.white, fontSize: 18),
   subtitleTextStyle: TextStyle(color: Color(0xff6d6d6d))
