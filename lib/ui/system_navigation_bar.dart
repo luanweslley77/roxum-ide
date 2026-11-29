@@ -40,6 +40,25 @@ class SystemNavigationBar {
   static final ValueNotifier<NavigationBarMode> mode =
       ValueNotifier(NavigationBarMode.overlay);
 
+  /// Navigation bar size reported by the host activity while it is visible.
+  /// Some vendor builds do not dispatch the inset back to Flutter when the bar
+  /// hides, so the push mode uses this value instead of the window inset.
+  static final ValueNotifier<double> revealedInset = ValueNotifier<double>(0);
+
+  static bool hasReportedInset = false;
+  static bool _listening = false;
+
+  static void _ensureListener() {
+    if (_listening) return;
+    _listening = true;
+    _channel.setMethodCallHandler((call) async {
+      if (call.method == 'navigationBarInset') {
+        hasReportedInset = true;
+        revealedInset.value = (call.arguments as num?)?.toDouble() ?? 0;
+      }
+    });
+  }
+
   static bool get _isAndroid =>
       !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
 
@@ -51,7 +70,10 @@ class SystemNavigationBar {
     NavigationBarMode value, {
     bool keepVisibleWithKeyboard = false,
   }) async {
+    _ensureListener();
     mode.value = value;
+    revealedInset.value = 0;
+    hasReportedInset = false;
     if (!_isAndroid) return;
     await _channel.invokeMethod<void>('setNavigationBarMode', {
       'mode': value.name,
@@ -71,6 +93,8 @@ class SystemNavigationBar {
   /// Hides the navigation bar again after it was revealed by an edge swipe.
   static Future<void> hide() async {
     if (!_isAndroid) return;
+    hasReportedInset = true;
+    revealedInset.value = 0;
     await _channel.invokeMethod<void>('hideNavigationBar');
   }
 }
@@ -318,16 +342,40 @@ class _PushContentInsetState extends State<_PushContentInset> {
   bool _barVisible = false;
 
   @override
+  void initState() {
+    super.initState();
+    SystemNavigationBar.revealedInset.addListener(_onInsetChanged);
+  }
+
+  @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    final bottom = MediaQuery.paddingOf(context).bottom;
-    _barVisible = bottom > 0;
-    if (bottom <= 0) {
+    _updateAutoHide();
+  }
+
+  void _onInsetChanged() {
+    _updateAutoHide();
+  }
+
+  double get _targetInset {
+    final media = MediaQuery.of(context);
+    if (media.viewInsets.bottom > 0) return media.padding.bottom;
+    if (SystemNavigationBar.hasReportedInset) {
+      return SystemNavigationBar.revealedInset.value;
+    }
+    return media.padding.bottom;
+  }
+
+  void _updateAutoHide() {
+    final inset = _targetInset;
+    _barVisible = inset > 0;
+    if (inset <= 0) {
       _autoHideTimer?.cancel();
       _autoHideTimer = null;
-      return;
+    } else {
+      _autoHideTimer ??= Timer(_autoHideDelay, _hideNavigationBar);
     }
-    _autoHideTimer ??= Timer(_autoHideDelay, _hideNavigationBar);
+    if (mounted) setState(() {});
   }
 
   void _hideNavigationBar() {
@@ -347,6 +395,7 @@ class _PushContentInsetState extends State<_PushContentInset> {
 
   @override
   void dispose() {
+    SystemNavigationBar.revealedInset.removeListener(_onInsetChanged);
     _autoHideTimer?.cancel();
     super.dispose();
   }
@@ -357,7 +406,7 @@ class _PushContentInsetState extends State<_PushContentInset> {
     return _HideBarOnEmptyTap(
       onEmptyTap: _hideBarOnEmptyTap,
       child: TweenAnimationBuilder<double>(
-        tween: Tween<double>(end: media.padding.bottom),
+        tween: Tween<double>(end: _targetInset),
         duration: _animationDuration,
         curve: Curves.easeOutCubic,
         builder: (context, bottom, child) {

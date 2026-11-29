@@ -13,6 +13,7 @@ import android.os.Looper
 import android.provider.OpenableColumns
 import android.util.Log
 import androidx.annotation.NonNull
+import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -56,6 +57,7 @@ class MainActivity : FlutterActivity() {
     private var navigationBarMode = "overlay"
     private var keepNavigationBarWithKeyboard = false
     private var keyboardVisible = false
+    private var systemUiChannel: MethodChannel? = null
 
     private val overlayHideDelayMs = 3000L
     private val hideHandler = Handler(Looper.getMainLooper())
@@ -86,6 +88,9 @@ class MainActivity : FlutterActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         splitInstallService = SplitInstallService(applicationContext)
+        window.decorView.setOnSystemUiVisibilityChangeListener { visibility ->
+            reportNavigationBarInset(visibility)
+        }
         handleIncomingIntent(intent)
     }
 
@@ -153,6 +158,29 @@ class MainActivity : FlutterActivity() {
         }
         WindowCompat.getInsetsController(window, window.decorView)
             .hide(WindowInsetsCompat.Type.navigationBars())
+        systemUiChannel?.invokeMethod("navigationBarInset", 0.0)
+    }
+
+    /**
+     * Reports the navigation bar size while it is visible. Some vendor builds
+     * reveal or hide the bar without dispatching the window inset back to
+     * Flutter, so the interface uses this value to move the content and return
+     * it to the full height.
+     */
+    @Suppress("DEPRECATION")
+    private fun reportNavigationBarInset(visibility: Int) {
+        val hidden = visibility and View.SYSTEM_UI_FLAG_HIDE_NAVIGATION != 0
+        val insetPx = if (hidden) {
+            0
+        } else {
+            ViewCompat.getRootWindowInsets(window.decorView)
+                ?.getInsetsIgnoringVisibility(WindowInsetsCompat.Type.navigationBars())
+                ?.bottom ?: 0
+        }
+        systemUiChannel?.invokeMethod(
+            "navigationBarInset",
+            insetPx / resources.displayMetrics.density,
+        )
     }
 
     /**
@@ -203,6 +231,10 @@ class MainActivity : FlutterActivity() {
             trackedGesture = false
             touchDownWebView = null
         } else if (event.actionMasked == MotionEvent.ACTION_CANCEL) {
+            if (navigationBarMode == "overlay") {
+                hideHandler.removeCallbacks(hideRunnable)
+                hideHandler.postDelayed(hideRunnable, overlayHideDelayMs)
+            }
             trackedGesture = false
             touchDownWebView = null
         }
@@ -256,10 +288,12 @@ class MainActivity : FlutterActivity() {
             }
         }
 
-        MethodChannel(
+        val systemUiChannel = MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
             SYSTEM_UI_CHANNEL
-        ).setMethodCallHandler { call, result ->
+        )
+        this.systemUiChannel = systemUiChannel
+        systemUiChannel.setMethodCallHandler { call, result ->
             when (call.method) {
                 "setNavigationBarMode" -> {
                     systemBarsConfigured = true
