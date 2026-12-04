@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:code_forge/code_forge.dart';
+import 'package:flutter/gestures.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:flutter_svg/svg.dart';
 import 'package:material_ui/material_ui.dart';
@@ -52,10 +54,12 @@ class _CodeEditorState extends State<CodeEditor> with AutomaticKeepAliveClientMi
   String? _currentCopilotUuid;
   bool _isUpdatingGhostText = false;
   bool _awaitingManualCopilotCompletion = false;
+  late _DrawerEdgeFocusNode _focusNode;
 
   @override
   void initState() {
     super.initState();
+    _focusNode = _DrawerEdgeFocusNode();
     final controller = widget.codeController;
     final ext = path.extension(widget.filePath.path).toLowerCase();
     if ((ext == '.tsx' || ext == '.jsx') && controller.lspConfig == null) {
@@ -103,6 +107,28 @@ class _CodeEditorState extends State<CodeEditor> with AutomaticKeepAliveClientMi
           });
         });
       }
+    });
+  }
+
+  @override
+  void didUpdateWidget(covariant CodeEditor oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.filePath.path != widget.filePath.path ||
+        oldWidget.language.name != widget.language.name) {
+      _replaceFocusNode();
+    }
+  }
+
+  void _replaceFocusNode() {
+    final oldNode = _focusNode;
+    final hadFocus = oldNode.hasFocus;
+    _focusNode = _DrawerEdgeFocusNode();
+    widget.codeController.focusNode = _focusNode;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && hadFocus) {
+        _focusNode.requestFocus();
+      }
+      oldNode.dispose();
     });
   }
 
@@ -253,6 +279,7 @@ class _CodeEditorState extends State<CodeEditor> with AutomaticKeepAliveClientMi
     _statusRefreshTimer?.cancel();
     _copilotDebounceTimer?.cancel();
     _copilotSubscription?.cancel();
+    _focusNode.dispose();
     super.dispose();
   }
 
@@ -281,62 +308,67 @@ class _CodeEditorState extends State<CodeEditor> with AutomaticKeepAliveClientMi
                   );
                 }
               },
-              child: BlocBuilder<AIBloc, AIState>(
-                builder: (context, aiState) {
-                  final ext = path.extension(widget.filePath.path).toLowerCase();
-                  final primaryMode = widget.language.language;
+              child: _DrawerEdgeFocusGuard(
+                focusNode: _focusNode,
+                controller: codeController,
+                child: BlocBuilder<AIBloc, AIState>(
+                  builder: (context, aiState) {
+                    final ext = path.extension(widget.filePath.path).toLowerCase();
+                    final primaryMode = widget.language.language;
 
-                  return CodeForge(
-                    codeForgeFeatures: CodeForgeFeatures(
-                      enableMinimap: false,
-                      useSpaceAsTab: (configState.codeForgeConfig['useSpaceAsTab'] ?? false) as bool,
-                      lineWrap: (configState.codeForgeConfig['lineWrap'] ?? false) as bool,
-                      enableFolding: (configState.codeForgeConfig['enableFolding'] ?? true) as bool,
-                      enableGuideLines: (configState.codeForgeConfig['indentLineStatus'] ?? true) as bool,
-                    ),
-                    tabSize: (configState.codeForgeConfig['tabSize'] ?? 2) as int,
-                    key: ValueKey('${widget.filePath.path}:${widget.language.name}'),
-                    horizontalScrollController: null,
-                    verticalScrollController: null,
-                    language: primaryMode,
-                    extraLanguages: (() {
-                      if (ext == '.tsx' || ext == '.jsx' || ext == '.md') {
-                        final Mode? xmlMode = langxml.language;
-                        if (xmlMode != null) {
-                          return <Mode>[xmlMode];
+                    return CodeForge(
+                      focusNode: _focusNode,
+                      codeForgeFeatures: CodeForgeFeatures(
+                        enableMinimap: false,
+                        useSpaceAsTab: (configState.codeForgeConfig['useSpaceAsTab'] ?? false) as bool,
+                        lineWrap: (configState.codeForgeConfig['lineWrap'] ?? false) as bool,
+                        enableFolding: (configState.codeForgeConfig['enableFolding'] ?? true) as bool,
+                        enableGuideLines: (configState.codeForgeConfig['indentLineStatus'] ?? true) as bool,
+                      ),
+                      tabSize: (configState.codeForgeConfig['tabSize'] ?? 2) as int,
+                      key: ValueKey('${widget.filePath.path}:${widget.language.name}'),
+                      horizontalScrollController: null,
+                      verticalScrollController: null,
+                      language: primaryMode,
+                      extraLanguages: (() {
+                        if (ext == '.tsx' || ext == '.jsx' || ext == '.md') {
+                          final Mode? xmlMode = langxml.language;
+                          if (xmlMode != null) {
+                            return <Mode>[xmlMode];
+                          }
                         }
-                      }
 
-                      return const <Mode>[];
-                    })(),
-                    customCodeSnippets: widget.language.customCodeSnippet,
-                    filePath: widget.filePath.path,
-                    codeForgeStyling: CodeForgeStyling(
-                      selectionStyle: CodeSelectionStyle(
-                        selectionColor: Colors.blueAccent.withAlpha(80),
-                        cursorBubbleColor: Colors.blue,
+                        return const <Mode>[];
+                      })(),
+                      customCodeSnippets: widget.language.customCodeSnippet,
+                      filePath: widget.filePath.path,
+                      codeForgeStyling: CodeForgeStyling(
+                        selectionStyle: CodeSelectionStyle(
+                          selectionColor: Colors.blueAccent.withAlpha(80),
+                          cursorBubbleColor: Colors.blue,
+                        ),
+                        matchedWordStyle: const MatchedWordStyle(
+                          currentMatchStyle: TextStyle(backgroundColor: Color(0xFFFFA726)),
+                          otherMatchStyle: TextStyle(backgroundColor: Color(0x55FFFF00)),
+                        ),
+                        textStyle: TextStyle(
+                          fontFamily: configState.codeForgeConfig['fontFamily'],
+                          fontSize: configState.fontSize,
+                        ),
                       ),
-                      matchedWordStyle: const MatchedWordStyle(
-                        currentMatchStyle: TextStyle(backgroundColor: Color(0xFFFFA726)),
-                        otherMatchStyle: TextStyle(backgroundColor: Color(0x55FFFF00)),
-                      ),
-                      textStyle: TextStyle(
-                        fontFamily: configState.codeForgeConfig['fontFamily'],
-                        fontSize: configState.fontSize,
-                      ),
-                    ),
-                    editorTheme: getMergedHighlightThemes(configState.codeForgeConfig)[configState.codeForgeConfig['theme']],
-                    controller: codeController,
-                    undoController: widget.undoRedoController,
-                    findController: widget.findController,
-                    finderBuilder: (context, findController) {
-                      return FindPanelWidget(
-                        controller: findController,
-                        onClose: widget.onFindPanelClose,
-                      );
-                    },
-                  );
-                },
+                      editorTheme: getMergedHighlightThemes(configState.codeForgeConfig)[configState.codeForgeConfig['theme']],
+                      controller: codeController,
+                      undoController: widget.undoRedoController,
+                      findController: widget.findController,
+                      finderBuilder: (context, findController) {
+                        return FindPanelWidget(
+                          controller: findController,
+                          onClose: widget.onFindPanelClose,
+                        );
+                      },
+                    );
+                  },
+                ),
               ),
             );
           },
@@ -347,6 +379,334 @@ class _CodeEditorState extends State<CodeEditor> with AutomaticKeepAliveClientMi
 
   @override
   bool get wantKeepAlive => true;
+}
+
+/// Focus node that can ignore focus requests while a touch that may become a
+/// drawer-opening drag is still being tracked.
+class _DrawerEdgeFocusNode extends FocusNode {
+  bool _suppressRequest = false;
+  bool _requestedWhileSuppressed = false;
+
+  bool get requestedWhileSuppressed => _requestedWhileSuppressed;
+
+  void beginSuppression() {
+    _suppressRequest = true;
+    _requestedWhileSuppressed = false;
+  }
+
+  void clearSuppression() {
+    _suppressRequest = false;
+  }
+
+  void focusAfterTap() {
+    _suppressRequest = false;
+    requestFocus();
+  }
+
+  @override
+  void requestFocus([FocusNode? node]) {
+    if (_suppressRequest) {
+      _requestedWhileSuppressed = true;
+      return;
+    }
+    super.requestFocus(node);
+  }
+}
+
+/// Tracks touches that start in the band used by Flutter to open the drawer.
+///
+/// The Scaffold drawer's edge-drag detector is translucent, so its initial
+/// touch also reaches the editor. code_forge reacts to that touch by requesting
+/// focus on pointer down and by asking its text input connection to show the
+/// keyboard on pointer up, even when the gesture becomes a drawer drag.
+///
+/// This guard leaves the touch untouched. It holds back the focus request and
+/// uses the editor controller's keyboard show gate until the gesture is
+/// resolved. When the pointers are released it checks the real drawer state: a
+/// tap, or a drag that did not open the drawer, restores focus and shows the
+/// keyboard; an open drawer keeps it closed and hides one that was already
+/// open. Multi-touch is detected from the distance change between pointers,
+/// like ScaleGestureRecognizer, so a pinch does not show the keyboard on the
+/// first finger release.
+class _DrawerEdgeFocusGuard extends StatefulWidget {
+  final _DrawerEdgeFocusNode focusNode;
+  final CodeForgeController controller;
+  final Widget child;
+
+  const _DrawerEdgeFocusGuard({
+    required this.focusNode,
+    required this.controller,
+    required this.child,
+  });
+
+  @override
+  State<_DrawerEdgeFocusGuard> createState() => _DrawerEdgeFocusGuardState();
+}
+
+class _DrawerEdgeFocusGuardState extends State<_DrawerEdgeFocusGuard> {
+  // Width of the edge band used by the Scaffold's DrawerController to open the
+  // drawer with a drag. Mirrors Flutter's private _kEdgeDragWidth.
+  static const double _drawerEdgeDragWidth = 20.0;
+
+  // ScaleGestureRecognizer accepts a pinch once the distance between the
+  // pointers changes by more than 5% of the initial distance.
+  static const double _pinchScaleSlop = 0.05;
+
+  final Set<int> _pointersDown = <int>{};
+  final Set<int> _edgeBandPointers = <int>{};
+  final Map<int, Offset> _pointerStartPositions = <int, Offset>{};
+  final Map<int, Offset> _pointerPositions = <int, Offset>{};
+  int? _edgePointer;
+  int? _pinchPointerA;
+  int? _pinchPointerB;
+  double? _pinchInitialDistance;
+  bool _edgeGestureActive = false;
+  bool _multiTouch = false;
+  bool _cancelled = false;
+  bool _suppressKeyboardShow = false;
+  bool _isRtl = false;
+  double _edgeWidth = _drawerEdgeDragWidth;
+  double _touchSlop = kTouchSlop;
+  late final bool Function() _keyboardGate;
+
+  @override
+  void initState() {
+    super.initState();
+    _keyboardGate = () => !_suppressKeyboardShow;
+    widget.controller.shouldShowKeyboard = _keyboardGate;
+  }
+
+  @override
+  void didUpdateWidget(covariant _DrawerEdgeFocusGuard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller) {
+      if (oldWidget.controller.shouldShowKeyboard == _keyboardGate) {
+        oldWidget.controller.shouldShowKeyboard = null;
+      }
+      widget.controller.shouldShowKeyboard = _keyboardGate;
+    }
+    if (oldWidget.focusNode != widget.focusNode) {
+      oldWidget.focusNode.clearSuppression();
+      _resetGesture();
+      _suppressKeyboardShow = false;
+    }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final padding = MediaQuery.paddingOf(context);
+    _isRtl = Directionality.of(context) == TextDirection.rtl;
+    _edgeWidth =
+        _drawerEdgeDragWidth + (_isRtl ? padding.right : padding.left);
+    _touchSlop =
+        MediaQuery.maybeGestureSettingsOf(context)?.touchSlop ?? kTouchSlop;
+  }
+
+  bool _isInEdgeBand(Offset localPosition, double width) {
+    return _isRtl
+        ? localPosition.dx >= width - _edgeWidth
+        : localPosition.dx <= _edgeWidth;
+  }
+
+  void _setPinchBaseline() {
+    _pinchPointerA = null;
+    _pinchPointerB = null;
+    _pinchInitialDistance = null;
+    if (_pointersDown.length < 2) return;
+
+    final first = _pointersDown.elementAt(0);
+    final second = _pointersDown.elementAt(1);
+    final firstPosition = _pointerPositions[first];
+    final secondPosition = _pointerPositions[second];
+    if (firstPosition == null || secondPosition == null) return;
+
+    _pinchPointerA = first;
+    _pinchPointerB = second;
+    _pinchInitialDistance = (firstPosition - secondPosition).distance;
+  }
+
+  void _handlePointerDown(PointerDownEvent event) {
+    _pointersDown.add(event.pointer);
+    _pointerStartPositions[event.pointer] = event.position;
+    _pointerPositions[event.pointer] = event.position;
+    if (!_edgeGestureActive) {
+      _suppressKeyboardShow = false;
+    }
+    if (_pointersDown.length >= 2 && _pinchInitialDistance == null) {
+      _setPinchBaseline();
+    }
+
+    final width = context.size?.width;
+    final isInEdgeBand =
+        width != null && _isInEdgeBand(event.localPosition, width);
+    if (isInEdgeBand) {
+      _edgeBandPointers.add(event.pointer);
+    }
+
+    if (_edgeGestureActive) {
+      if (isInEdgeBand && _edgePointer == null) {
+        _edgePointer = event.pointer;
+      }
+      return;
+    }
+    if (!isInEdgeBand) return;
+
+    _edgeGestureActive = true;
+    _edgePointer = event.pointer;
+    _suppressKeyboardShow = true;
+    widget.focusNode.beginSuppression();
+  }
+
+  void _handlePointerMove(PointerMoveEvent event) {
+    _pointerPositions[event.pointer] = event.position;
+    _trackMultiTouchMovement(event);
+  }
+
+  void _trackMultiTouchMovement(PointerMoveEvent event) {
+    if (_multiTouch) return;
+
+    final first = _pinchPointerA;
+    final second = _pinchPointerB;
+    final initialDistance = _pinchInitialDistance;
+    if (first != null &&
+        second != null &&
+        initialDistance != null &&
+        initialDistance > 0) {
+      final firstPosition = _pointerPositions[first];
+      final secondPosition = _pointerPositions[second];
+      if (firstPosition != null && secondPosition != null) {
+        final ratio =
+            (firstPosition - secondPosition).distance / initialDistance;
+        if (ratio > 1 + _pinchScaleSlop ||
+            ratio < 1 / (1 + _pinchScaleSlop)) {
+          _multiTouch = true;
+          return;
+        }
+      }
+    }
+
+    if (_pointersDown.length < 2) return;
+    final start = _pointerStartPositions[event.pointer];
+    if (start != null && (event.position - start).distance > _touchSlop) {
+      _multiTouch = true;
+    }
+  }
+
+  void _handlePointerUp(PointerUpEvent event) {
+    _finishPointer(event.pointer);
+  }
+
+  void _handlePointerCancel(PointerCancelEvent event) {
+    if (event.pointer == _edgePointer) {
+      _cancelled = true;
+    }
+    _finishPointer(event.pointer);
+  }
+
+  void _finishPointer(int pointer) {
+    final hadEdgeGesture = _edgeGestureActive;
+    _pointersDown.remove(pointer);
+    _pointerStartPositions.remove(pointer);
+    _pointerPositions.remove(pointer);
+    _edgeBandPointers.remove(pointer);
+    if (pointer == _edgePointer) {
+      // Hand tracking to another pointer that also started in the edge band so
+      // a cancellation on a later pointer is still attributed to the gesture.
+      _edgePointer = _edgeBandPointers.isEmpty ? null : _edgeBandPointers.first;
+    }
+    _setPinchBaseline();
+
+    if (_pointersDown.isNotEmpty) return;
+
+    final wantsFocus = hadEdgeGesture &&
+        !_multiTouch &&
+        !_cancelled &&
+        (widget.focusNode.requestedWhileSuppressed ||
+            widget.focusNode.hasFocus);
+    _resetGesture();
+    if (!hadEdgeGesture) return;
+
+    // The drawer recognizer and code_forge both finish handling the pointer up
+    // after this listener. Resolve in a microtask so the drawer state is final
+    // and code_forge's own keyboard show request is already vetoed.
+    scheduleMicrotask(() {
+      if (!mounted) return;
+      // isDrawerOpen is updated synchronously by DrawerController's
+      // drawerCallback with the settle direction, so a fling that opens the
+      // drawer is already reflected here.
+      final drawerOpened =
+          context.findAncestorStateOfType<ScaffoldState>()?.isDrawerOpen ??
+          false;
+      _suppressKeyboardShow = false;
+      if (drawerOpened) {
+        // Dismiss the editor's keyboard so it does not stay over the drawer.
+        final connection = widget.controller.connection;
+        if (connection != null && connection.attached) {
+          unawaited(
+            SystemChannels.textInput.invokeMethod<void>('TextInput.hide'),
+          );
+        }
+        widget.focusNode.unfocus();
+        return;
+      }
+      if (!wantsFocus) return;
+      widget.focusNode.focusAfterTap();
+      // Re-read after focusing so a connection reattached by the focus listener
+      // is used. show() is idempotent if focus already opened the keyboard.
+      final connection = widget.controller.connection;
+      if (connection != null && connection.attached) {
+        connection.show();
+      }
+    });
+  }
+
+  void _resetGesture() {
+    _edgeGestureActive = false;
+    _edgePointer = null;
+    _pointersDown.clear();
+    _edgeBandPointers.clear();
+    _pointerStartPositions.clear();
+    _pointerPositions.clear();
+    _pinchPointerA = null;
+    _pinchPointerB = null;
+    _pinchInitialDistance = null;
+    _multiTouch = false;
+    _cancelled = false;
+    widget.focusNode.clearSuppression();
+  }
+
+  @override
+  void dispose() {
+    _suppressKeyboardShow = false;
+    if (widget.controller.shouldShowKeyboard == _keyboardGate) {
+      widget.controller.shouldShowKeyboard = null;
+    }
+    _pointersDown.clear();
+    _edgeBandPointers.clear();
+    _pointerStartPositions.clear();
+    _pointerPositions.clear();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        widget.child,
+        Positioned.fill(
+          child: Listener(
+            behavior: HitTestBehavior.translucent,
+            onPointerDown: _handlePointerDown,
+            onPointerMove: _handlePointerMove,
+            onPointerUp: _handlePointerUp,
+            onPointerCancel: _handlePointerCancel,
+          ),
+        ),
+      ],
+    );
+  }
 }
 
 class EditorArea extends StatefulWidget {
