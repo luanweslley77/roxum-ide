@@ -9,7 +9,13 @@ environment:
 dependencies:
   android_intent_plus: ^6.0.0
   bloc: ^9.2.2
-  code_forge: ^12.0.0
+  # Temporary until the gutter pointer fix is released upstream:
+  # https://github.com/heckmon/code_forge/pull/124
+  # Revert to the published package after that release.
+  code_forge:
+    git:
+      url: https://github.com/luanweslley77/code_forge.git
+      ref: 036ba3c60ffb37065e70c0a6d4bfbf9634b894fe
   cryptography: ^2.9.0
   dartssh2: ^4.2.0
   diff_match_patch: ^0.4.1
