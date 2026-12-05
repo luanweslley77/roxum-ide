@@ -156,11 +156,12 @@ packages:
   code_forge:
     dependency: "direct main"
     description:
-      name: code_forge
-      sha256: b79e71f1156d3b0c3868678dc13b150dd3ebb176a118498d979d8eb2d77f4144
-      url: "https://pub.dev"
-    source: hosted
-    version: "12.0.0"
+      path: "."
+      ref: "036ba3c60ffb37065e70c0a6d4bfbf9634b894fe"
+      resolved-ref: "036ba3c60ffb37065e70c0a6d4bfbf9634b894fe"
+      url: "https://github.com/luanweslley77/code_forge.git"
+    source: git
+    version: "12.1.0"
   collection:
     dependency: transitive
     description:
