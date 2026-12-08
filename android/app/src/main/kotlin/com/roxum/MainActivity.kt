@@ -2,7 +2,9 @@ package com.roxum
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.content.Intent
@@ -48,7 +50,9 @@ class MainActivity : FlutterActivity() {
     private val PFD_CHANNEL = "roxum/pfd"
     private val PFD_EVENTS_CHANNEL = "roxum/pfd_events"
     private val SYSTEM_UI_CHANNEL = "roxum/system_ui"
+    private val CLONE_CHANNEL = "roxum/git_clone"
     private val PICK_DIR_REQUEST = 9001
+    private val NOTIFICATION_PERMISSION_REQUEST = 9002
 
     private var immersiveNavigationEnabled = false
     private var imeVisible = false
@@ -255,6 +259,61 @@ class MainActivity : FlutterActivity() {
 
         MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
+            CLONE_CHANNEL
+        ).setMethodCallHandler { call, result ->
+            when (call.method) {
+                "startCloneService" -> {
+                    requestNotificationPermissionIfNeeded()
+                    val repository = call.argument<String>("repository")
+                        ?.takeIf { it.isNotBlank() }
+                        ?: "repository"
+                    try {
+                        // Reply only after the service reaches the foreground,
+                        // so the caller knows the clone is really protected.
+                        GitCloneService.start(this, repository) { promoted ->
+                            runOnUiThread { result.success(promoted) }
+                        }
+                    } catch (e: RuntimeException) {
+                        Log.w(TAG, "Could not start clone service", e)
+                        result.success(false)
+                    }
+                }
+
+                "updateCloneProgress" -> {
+                    val progress = (call.argument<Number>("progress") ?: 0.0)
+                        .toDouble()
+                        .coerceIn(0.0, 1.0)
+                    GitCloneService.updateProgress(progress)
+                    result.success(null)
+                }
+
+                "stopCloneService" -> {
+                    GitCloneService.stop()
+                    result.success(null)
+                }
+
+                "setClonePid" -> {
+                    result.success(GitCloneService.setGitPid(call.argument<Int>("pid") ?: 0))
+                }
+
+                "consumeCloneAborted" -> {
+                    result.success(GitCloneService.consumeAborted())
+                }
+
+                "terminateClonePid" -> {
+                    result.success(
+                        GitCloneService.terminateExternalPid(
+                            call.argument<Int>("pid") ?: 0
+                        )
+                    )
+                }
+
+                else -> result.notImplemented()
+            }
+        }
+
+        MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
             SYSTEM_UI_CHANNEL
         ).setMethodCallHandler { call, result ->
             when (call.method) {
@@ -447,7 +506,33 @@ class MainActivity : FlutterActivity() {
         }
         splitInstallService.unregisterListener()
         pfdEventSink = null
+        // The Flutter engine lives with this activity, so the Dart side cannot
+        // stop the clone service after the activity is gone; end the clone.
+        GitCloneService.abort()
         super.onDestroy()
+    }
+
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
+                PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(
+                arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                NOTIFICATION_PERMISSION_REQUEST,
+            )
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // The dataSync budget only accrues while the app is in the background.
+        GitCloneService.onAppVisible()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        GitCloneService.onAppHidden()
     }
 
     private fun launchSafPicker() {
