@@ -14,6 +14,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../bloc/ui_bloc/ui_bloc.dart';
 import '../utils/constants.dart';
 import '../utils/functions.dart';
+import '../utils/git_clone.dart';
 import '../utils/themes.dart';
 
 class SetupTerminal extends StatefulWidget {
@@ -23,6 +24,7 @@ class SetupTerminal extends StatefulWidget {
   final bool isRun;
   final int? sshId, termuxId;
   final String? commandToExecuteInSSH;
+  final String? templatePath;
 
   const SetupTerminal({
     super.key,
@@ -34,7 +36,8 @@ class SetupTerminal extends StatefulWidget {
     this.isRun = false,
     this.sshId,
     this.termuxId,
-    this.commandToExecuteInSSH
+    this.commandToExecuteInSSH,
+    this.templatePath,
   });
 
   @override
@@ -46,6 +49,7 @@ class EmbeddedTerminal extends StatelessWidget {
   final List<String> args;
   final bool showKeyboardMenu;
   final bool readOnly;
+  final String? templatePath;
 
   const EmbeddedTerminal({
     super.key,
@@ -53,6 +57,7 @@ class EmbeddedTerminal extends StatelessWidget {
     this.args = const [],
     this.showKeyboardMenu = true,
     this.readOnly = false,
+    this.templatePath,
   });
 
   @override
@@ -63,6 +68,7 @@ class EmbeddedTerminal extends StatelessWidget {
       useScaffold: false,
       showKeyboardMenu: showKeyboardMenu,
       readOnly: readOnly,
+      templatePath: templatePath,
     );
   }
 }
@@ -657,14 +663,30 @@ class _SetupTerminalState extends State<SetupTerminal> {
       'CC': 'clang'
     };
 
-    final process = Pty.start(
-      '$_sharedPath/libbash.so',
-      workingDirectory: widget.projectDir,
-      environment: enVars,
-      rows: runtime.terminal.viewHeight,
-      columns: runtime.terminal.viewWidth,
-      arguments: args,
-    );
+    final templatePath = widget.templatePath;
+    final lease = templatePath == null ? null : await GitClone.acquirePaths([templatePath]);
+    if (templatePath != null && lease == null) {
+      runtime.terminal.write('\r\n$clonePathUnavailable');
+      return;
+    }
+    if (templatePath != null && (!mounted || !sessionRuntimes.containsKey(runtime.sessionId))) {
+      await lease?.release();
+      return;
+    }
+    final Pty process;
+    try {
+      process = Pty.start(
+        '$_sharedPath/libbash.so',
+        workingDirectory: widget.projectDir,
+        environment: enVars,
+        rows: runtime.terminal.viewHeight,
+        columns: runtime.terminal.viewWidth,
+        arguments: args,
+      );
+    } catch (_) {
+      await lease?.release();
+      rethrow;
+    }
 
     runtime.pty = process;
     _sessionBloc.add(
@@ -676,7 +698,11 @@ class _SetupTerminalState extends State<SetupTerminal> {
       .transform(const Utf8Decoder())
       .listen(runtime.terminal.write);
 
-    process.exitCode.then((code) {
+    final exit = process.exitCode;
+    if (lease != null) {
+      unawaited(exit.then<void>((_) => lease.release(), onError: (Object _) => lease.release()));
+    }
+    exit.then((code) {
       if (!sessionRuntimes.containsKey(runtime.sessionId)) return;
       runtime.pty = null;
       runtime.terminal.write('\r\n\n[Program finished with exit code $code]');

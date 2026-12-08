@@ -7,6 +7,7 @@ import 'package:path/path.dart' as path;
 import 'package:roxum/bloc/repo_bloc/repo_bloc.dart';
 import 'package:roxum/bloc/ui_bloc/ui_bloc.dart';
 import 'package:roxum/utils/functions.dart';
+import 'package:roxum/utils/git_clone.dart';
 import 'package:roxum/utils/themes.dart';
 import 'package:vscode_material_icon_theme/vscode_material_icon_theme.dart';
 
@@ -67,7 +68,16 @@ class _DirectoryTreeViewerState extends State<DirectoryTreeViewerCustom> {
   final TextEditingController _renameController = TextEditingController();
 
   @override
+  void initState() {
+    super.initState();
+    GitClone.visibility.addListener(_refreshCloneVisibility);
+  }
+
+  void _refreshCloneVisibility() => setState(() {});
+
+  @override
   void dispose() {
+    GitClone.visibility.removeListener(_refreshCloneVisibility);
     _controller.dispose();
     _renameController.dispose();
     super.dispose();
@@ -171,35 +181,57 @@ class _DirectoryTreeViewerState extends State<DirectoryTreeViewerCustom> {
     });
   }
 
-  void createEntry(Directory parent) {
+  Future<void> _changePaths(List<String> paths, void Function() action) async {
+    final lease = await GitClone.acquirePaths(paths);
+    if (lease == null) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text(clonePathUnavailable)));
+      }
+      return;
+    }
+    try {
+      if (mounted) action();
+    } finally {
+      await lease.release();
+    }
+  }
+
+  Future<void> createEntry(Directory parent) async {
     final value = _controller.text.trim();
     if (value.isNotEmpty) {
       final newPath = path.join(parent.path, value);
-      if (isFolderCreation) {
-        Directory(newPath).createSync();
-      } else {
-        File(newPath).createSync();
-      }
+      final createFolder = isFolderCreation;
+      await _changePaths([newPath], () {
+        if (createFolder) {
+          Directory(newPath).createSync();
+        } else {
+          File(newPath).createSync();
+        }
+      });
     }
+    if (!mounted) return;
     stopCreating();
     try {
       context.read<RepoStatusBloc>().add(LoadRepoStatus(widget.rootPath));
     } catch (_) {}
   }
 
-  void renameEntry(String oldPath, bool isFolder) {
+  Future<void> renameEntry(String oldPath, bool isFolder) async {
     final value = _renameController.text.trim();
     if (value.isNotEmpty && value != path.basename(oldPath)) {
       final parentDir = path.dirname(oldPath);
       final newPath = path.join(parentDir, value);
       try {
-        if (isFolder) {
-          Directory(oldPath).renameSync(newPath);
-        } else {
-          File(oldPath).renameSync(newPath);
-        }
+        await _changePaths([oldPath, newPath], () {
+          if (isFolder) {
+            Directory(oldPath).renameSync(newPath);
+          } else {
+            File(oldPath).renameSync(newPath);
+          }
+        });
       } catch (_) {}
     }
+    if (!mounted) return;
     stopRenaming();
     try {
       context.read<RepoStatusBloc>().add(LoadRepoStatus(widget.rootPath));
@@ -466,6 +498,7 @@ class _DirectoryTreeViewerState extends State<DirectoryTreeViewerCustom> {
     required bool isLast,
   }) {
     final entries = directory.listSync();
+    entries.removeWhere((entry) => GitClone.isHidden(entry.path));
     entries.sort((a, b) {
       if (a is Directory && b is File) return -1;
       if (a is File && b is Directory) return 1;
@@ -812,7 +845,7 @@ class _DirectoryTreeViewerState extends State<DirectoryTreeViewerCustom> {
     try {
       final entries = directory.listSync(recursive: true);
       for (final entry in entries) {
-        if (entry is Directory) {
+        if (entry is Directory && !GitClone.isHidden(entry.path)) {
           paths.add(entry.path);
         }
       }
@@ -919,9 +952,10 @@ class _DirectoryTreeViewerState extends State<DirectoryTreeViewerCustom> {
     );
   }
 
-  void _performFolderDeletion(BuildContext context, Directory directory) {
+  Future<void> _performFolderDeletion(BuildContext context, Directory directory) async {
     try {
-      directory.deleteSync(recursive: true);
+      await _changePaths([directory.path], () => directory.deleteSync(recursive: true));
+      if (!mounted) return;
       setState(() {});
       if (context.mounted) {
         try {
@@ -1036,9 +1070,10 @@ class _DirectoryTreeViewerState extends State<DirectoryTreeViewerCustom> {
     );
   }
 
-  void _performFileDeletion(BuildContext context, File file) {
+  Future<void> _performFileDeletion(BuildContext context, File file) async {
     try {
-      file.deleteSync();
+      await _changePaths([file.path], file.deleteSync);
+      if (!mounted) return;
       setState(() {});
       if (context.mounted) {
         try {
