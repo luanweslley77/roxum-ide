@@ -341,38 +341,374 @@ Map<String, String> gitEnvs(String sharedPath) => {
   'ROXUM_SHARED_PATH': sharedPath,
 };
 
+/// Outcome of handing the git pid to the clone service.
+enum GitClonePidResult {
+  /// The service owns the process and will end it if it loses protection.
+  registered,
+
+  /// The service disappeared before taking ownership of the pid.
+  gone,
+
+  /// The clone was cancelled and the service already ended the process tree.
+  rejected,
+
+  /// The service took the pid but could not read its start time, so it
+  /// declined to signal and the caller ended the process itself.
+  unverified,
+
+  /// The service could not be reached; the abort path is unavailable.
+  failed;
+
+  static GitClonePidResult fromCode(int code) => switch (code) {
+    0 => rejected,
+    1 => registered,
+    2 => gone,
+    3 => unverified,
+    _ => failed,
+  };
+
+  /// True when the service can be trusted to end the process tree. Anything
+  /// else means the tree was already ended, or never owned.
+  bool get ownsProcess => this == registered;
+}
+
+/// Outcome of asking the native side to end a git tree.
+enum GitCloneTerminateResult {
+  /// The tree was found, fully walked and signalled.
+  killed(0),
+
+  /// The process was already gone, or is not the git that was observed.
+  notFound(1),
+
+  /// The pid identity was unknown, so nothing was signalled.
+  identityUnknown(2),
+
+  /// Some processes were signalled but the tree could not be fully covered.
+  incomplete(3),
+
+  /// The native side did not answer; nothing is known about the tree.
+  failed(4);
+
+  const GitCloneTerminateResult(this.code);
+
+  final int code;
+
+  /// Derived from [code] so the wire contract has a single source of truth.
+  static GitCloneTerminateResult fromCode(int code) => values.firstWhere(
+    (result) => result.code == code,
+    orElse: () => failed,
+  );
+}
+
+/// Maximum bytes of stderr kept between reads; a progress line is far shorter.
+const _maxStderrBuffer = 8192;
+
+/// Line breaks used by git to separate progress updates.
+final _lineBreak = RegExp(r'[\r\n]');
+
+/// Control, bidi and invisible-format characters that must never reach a
+/// notification title.
+final _nonPrintable = RegExp(
+  r'[\x00-\x1f\x7f-\x9f'
+  r'\u061c\u200b-\u200f\u2028\u2029\u202a-\u202e'
+  r'\u2060-\u2069\u206a-\u206f\ufeff]',
+);
+
 Future<void> cloneRepo(
   String location,
   String url,
   void Function(double progress) onProgress,
 ) async {
   final sharedPath = await NativeChannel.getLibraryPath();
-
-  final process = await Process.start(
-    '$binDir/git',
-    ['clone', '--progress', url],
-    workingDirectory: location,
-    environment: gitEnvs(sharedPath),
-  );
-
-  final progressRegex = RegExp(
-    r'(Receiving objects|Resolving deltas|Compressing objects):\s+(\d+)%',
-  );
-
-  process.stderr.listen((data) {
-    final text = String.fromCharCodes(data);
-
-    final match = progressRegex.firstMatch(text);
-    if (match != null) {
-      final percent = double.parse(match.group(2)!);
-      onProgress(percent / 100);
-    }
-  });
-
-  final exitCode = await process.exitCode;
-  if (exitCode != 0) {
-    throw Exception('git clone failed with exit code $exitCode');
+  // Without the foreground service the clone would stall as soon as the app
+  // leaves the foreground, so refuse instead of degrading silently.
+  if (!await NativeChannel.startGitCloneService(_repoLabel(url))) {
+    throw Exception('git clone stopped: the background service is unavailable');
   }
+
+  var lastPercent = -1;
+  var lastProgress = 0.0;
+  final pendingStderr = StringBuffer();
+  StreamSubscription<List<int>>? stderrSubscription;
+  // git creates the directory as it clones; a failure leaves it half-populated
+  // and the caller refuses to retry into an existing directory. Derive the path
+  // the same way the caller does, not from the display label.
+  final cloneDirName = extractRepoName(url);
+  final target = cloneDirName.isEmpty
+      ? null
+      : Directory('$location/$cloneDirName');
+  final existedBefore = await target?.exists() ?? true;
+
+  try {
+    final process = await Process.start(
+      '$binDir/git',
+      ['clone', '--progress', url],
+      workingDirectory: location,
+      environment: gitEnvs(sharedPath),
+    );
+    _drainStdout(process);
+
+    // Install the stderr listener before any await: the service calls can take
+    // seconds and an unread pipe blocks git once its buffer fills. Server-side
+    // `remote:` lines report their own phases, so anchor to a line start.
+    final progressRegex = RegExp(
+      r'(?:^|[\r\n])(Receiving objects|Resolving deltas|Compressing objects):\s+(\d+)%',
+    );
+
+    stderrSubscription = process.stderr.listen((data) {
+      // git separates updates with \r and may split one across chunks, so keep
+      // the trailing partial segment for the next event.
+      pendingStderr.write(utf8.decode(data, allowMalformed: true));
+      var buffer = pendingStderr.toString();
+      // A hostile or verbose remote can emit long lines without a break; keep
+      // only the tail so parsing stays bounded.
+      if (buffer.length > _maxStderrBuffer) {
+        buffer = buffer.substring(buffer.length - _maxStderrBuffer);
+        pendingStderr
+          ..clear()
+          ..write(buffer);
+      }
+      final lastBreak = buffer.lastIndexOf(_lineBreak);
+      if (lastBreak < 0) return;
+
+      final chunk = buffer.substring(0, lastBreak);
+      final remainder = buffer.substring(lastBreak + 1);
+      pendingStderr
+        ..clear()
+        ..write(remainder);
+
+      // Keep the newest update in the chunk, since earlier ones are stale.
+      final matches = progressRegex.allMatches(chunk);
+      if (matches.isEmpty) return;
+
+      final match = matches.last;
+      final overall = _overallProgress(
+        match.group(1)!,
+        double.parse(match.group(2)!),
+      );
+      if (overall <= lastProgress) return;
+
+      lastProgress = overall;
+      onProgress(overall);
+
+      final percent = (overall * 100).round();
+      if (percent != lastPercent) {
+        lastPercent = percent;
+        unawaited(NativeChannel.updateGitCloneProgress(overall));
+      }
+    }, onError: (Object e) {
+      debugPrint('Clone stderr stream failed: $e');
+    });
+
+    // The service records the pid identity itself while taking ownership, so
+    // no separate observation step is needed here.
+    var state = await NativeChannel.setGitClonePid(process.pid);
+    // A failed or unverified reply may only mean one unreadable /proc file;
+    // the service re-reads the identity when the cached value is unknown.
+    if (state == GitClonePidResult.failed ||
+        state == GitClonePidResult.unverified) {
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+      state = await NativeChannel.setGitClonePid(process.pid);
+    }
+    if (!state.ownsProcess) {
+      // Only a live process needs protection: a fast clone may already be done,
+      // and then its exit code is what matters, not a missing identity.
+      final exited =
+          await _exitCodeWithin(process, const Duration(milliseconds: 100));
+      if (exited != null) {
+        if (exited == 0) {
+          _reportDone(onProgress);
+          return;
+        }
+        // The service may have caused the exit, so use the same explanation as
+        // the live branch instead of reporting a bare exit code.
+        if (state == GitClonePidResult.rejected ||
+            state == GitClonePidResult.gone) {
+          throw Exception(_pidStateMessage(state));
+        }
+        throw Exception('git clone failed with exit code $exited');
+      }
+      // The service will not own the process, so it cannot end the tree later.
+      // Ask the native side again (it has the tree walk) and, if that still
+      // does not confirm, kill locally and stop the clone.
+      await _terminateTree(process);
+      // git may have completed between the probe above and the termination; a
+      // successful clone must not be reported as a failure.
+      if (await _exitCodeWithin(process, const Duration(seconds: 1)) == 0) {
+        _reportDone(onProgress);
+        return;
+      }
+      throw Exception(_pidStateMessage(state));
+    }
+
+    final exitCode = await process.exitCode;
+    if (exitCode != 0) {
+      final interrupted = await NativeChannel.consumeGitCloneAborted();
+      throw Exception(
+        interrupted
+            ? 'git clone stopped: background execution ended'
+            : 'git clone failed with exit code $exitCode',
+      );
+    }
+
+    // stderr can still flush after exit, and those lines report less than 100%.
+    lastProgress = 1.0;
+    unawaited(NativeChannel.updateGitCloneProgress(1.0));
+    _reportDone(onProgress);
+  } catch (e) {
+    // Only remove a directory this clone created and left incomplete: a
+    // callback throwing after success must not delete a finished repository.
+    if (target != null && !existedBefore && !await _hasGitDir(target)) {
+      try {
+        if (await target.exists()) await target.delete(recursive: true);
+      } catch (cleanupError) {
+        debugPrint('Could not remove partial clone: $cleanupError');
+      }
+    }
+    rethrow;
+  } finally {
+    // Stop the service even if cancelling the stream fails, or it would keep
+    // the notification and wake lock alive.
+    try {
+      await stderrSubscription?.cancel();
+    } catch (cancelError) {
+      debugPrint('Could not cancel clone stderr: $cancelError');
+    }
+    await NativeChannel.stopGitCloneService();
+  }
+}
+
+/// Reports completion to the caller; a throwing callback must not fail a clone
+/// that already succeeded.
+void _reportDone(void Function(double progress) onProgress) {
+  try {
+    onProgress(1.0);
+  } catch (e) {
+    debugPrint('Clone progress callback failed at completion: $e');
+  }
+}
+
+/// True when git finished writing a repository, which marks the clone as
+/// complete rather than partial.
+Future<bool> _hasGitDir(Directory target) async {
+  try {
+    return await Directory('${target.path}/.git').exists();
+  } catch (_) {
+    return false;
+  }
+}
+
+/// User-facing reason a clone was stopped, based on the service's pid state.
+String _pidStateMessage(GitClonePidResult state) => switch (state) {
+  GitClonePidResult.rejected => 'git clone stopped: the clone was cancelled',
+  GitClonePidResult.gone => 'git clone stopped: the background service ended',
+  GitClonePidResult.unverified =>
+    'git clone stopped: the git process identity could not be verified',
+  _ => 'git clone stopped: the background service lost the git process',
+};
+
+/// git writes progress to stderr but a few messages to stdout; both pipes must
+/// be drained or a full buffer blocks the child.
+void _drainStdout(Process process) {
+  // Errors are logged rather than thrown: an unhandled stream error would
+  // surface as an uncaught asynchronous failure.
+  process.stdout.listen(null, onError: (Object e) {
+    debugPrint('Clone stdout drain failed: $e');
+  });
+}
+
+/// Ends a git tree the service will not own.
+///
+/// The native side owns the tree walk and signals children before the parent,
+/// so it is asked first, while the parent is alive and its children are still
+/// discoverable. The call is retried because a single lost reply would leave
+/// the helpers running; the local kill is only a backstop for the parent, since
+/// Dart has no way to reach git's helpers once it exits.
+Future<void> _terminateTree(Process process) async {
+  var result = await NativeChannel.terminateGitClonePid(process.pid);
+  // Only retry outcomes that can change: a lost reply or a partial walk. A
+  // refusal or a missing process is final.
+  if (result == GitCloneTerminateResult.failed ||
+      result == GitCloneTerminateResult.incomplete) {
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    result = await NativeChannel.terminateGitClonePid(process.pid);
+  }
+  await _killProcess(process);
+}
+
+/// The exit code if the process already finished, or null when it is still
+/// running or the platform lost track of it — both mean the tree still needs
+/// to be terminated.
+Future<int?> _exitCodeWithin(Process process, Duration wait) async {
+  try {
+    return await process.exitCode.timeout(wait);
+  } on TimeoutException {
+    return null;
+  } catch (_) {
+    return null;
+  }
+}
+
+/// Waits for git to exit, escalating to SIGKILL if SIGTERM is ignored.
+///
+/// The signal is skipped when the process is already gone: its pid may belong
+/// to an unrelated process by then, and the service deliberately refuses to
+/// signal an unverified pid for exactly that reason.
+Future<void> _killProcess(Process process) async {
+  if (await _exitCodeWithin(process, const Duration(milliseconds: 100)) != null) {
+    return;
+  }
+
+  process.kill(ProcessSignal.sigterm);
+  // Wait for the child to actually die before returning: the caller may delete
+  // the clone directory right after, and git must not still be writing there.
+  final exited = await _exitCodeWithin(process, const Duration(seconds: 10));
+  if (exited != null) return;
+
+  process.kill(ProcessSignal.sigkill);
+  await _exitCodeWithin(process, const Duration(seconds: 5));
+}
+
+/// git reports each phase from 0 to 100%, so map them onto one bar.
+double _overallProgress(String phase, double percent) {
+  final fraction = (percent / 100).clamp(0.0, 1.0);
+  return switch (phase) {
+    'Compressing objects' => fraction * 0.10,
+    'Resolving deltas' => 0.90 + fraction * 0.10,
+    _ => 0.10 + fraction * 0.80,
+  };
+}
+
+/// Repository name safe to show on the lock screen.
+String _repoLabel(String url) {
+  // Strip userinfo from the raw string first: credentials may themselves
+  // contain '?' or '#', which would otherwise be cut before the rule sees
+  // them. Covers scheme URLs and scp-style remotes (user:token@host:org/repo).
+  var sanitized = url.replaceFirstMapped(
+    RegExp(r'^([a-zA-Z][\w+.-]*://)?[^/]*@'),
+    (match) => match.group(1) ?? '',
+  );
+  // Query strings and fragments may carry tokens.
+  sanitized = sanitized.split('#').first.split('?').first;
+
+  final uri = Uri.tryParse(sanitized);
+  final segments = uri?.pathSegments.where((segment) => segment.isNotEmpty);
+
+  var name = segments != null && segments.isNotEmpty
+      ? segments.last
+      : (uri?.host.isNotEmpty == true ? uri!.host : extractRepoName(sanitized));
+
+  // pathSegments percent-decodes, so a crafted path could inject control or
+  // bidi characters that spoof the notification; keep printable LTR text only.
+  name = name.replaceAll(_nonPrintable, '');
+
+  final trimmed = name.endsWith('.git')
+      ? name.substring(0, name.length - 4)
+      : name;
+  if (trimmed.isEmpty) return 'repository';
+  // Count runes, not UTF-16 units, so a surrogate pair is never split.
+  if (trimmed.runes.length <= 60) return trimmed;
+  return String.fromCharCodes(trimmed.runes.take(60));
 }
 
 Future<void> initRepo(String workspacePath) async {
@@ -2337,6 +2673,7 @@ class Extractor {
 
 class NativeChannel {
   static const MethodChannel _channel = MethodChannel('com.roxum');
+  static const MethodChannel _cloneChannel = MethodChannel('roxum/git_clone');
   static const MethodChannel _pfdMethodChannel = MethodChannel('roxum/pfd');
   static const EventChannel _pfdEventChannel = EventChannel('roxum/pfd_events');
 
@@ -2346,6 +2683,90 @@ class NativeChannel {
       return result;
     } on PlatformException catch (e) {
       return "Failed to load library: ${e.message}";
+    }
+  }
+
+  static Future<bool> startGitCloneService(String repository) async {
+    try {
+      final bool? started = await _cloneChannel
+          .invokeMethod<bool>('startCloneService', {'repository': repository})
+          .timeout(const Duration(seconds: 5), onTimeout: () {
+            // Give up on the reply, but make a late promotion stop itself
+            // instead of leaving an orphaned service behind.
+            unawaited(stopGitCloneService());
+            return false;
+          });
+      return started ?? false;
+    } catch (e) {
+      debugPrint('Failed to start clone service: $e');
+      return false;
+    }
+  }
+
+  static Future<void> updateGitCloneProgress(double progress) async {
+    try {
+      await _cloneChannel
+          .invokeMethod<void>(
+            'updateCloneProgress',
+            {'progress': progress.clamp(0.0, 1.0)},
+          )
+          .timeout(const Duration(seconds: 3), onTimeout: () {});
+    } catch (e) {
+      debugPrint('Failed to update clone progress: $e');
+    }
+  }
+
+  static Future<void> stopGitCloneService() async {
+    try {
+      await _cloneChannel
+          .invokeMethod<void>('stopCloneService')
+          .timeout(const Duration(seconds: 3), onTimeout: () {});
+    } catch (e) {
+      debugPrint('Failed to stop clone service: $e');
+    }
+  }
+
+  /// Lets the service end git itself if it loses the ability to protect it.
+  /// Failures are reported as [GitClonePidResult.failed], which is distinct
+  /// from a service that is merely still starting.
+  static Future<GitClonePidResult> setGitClonePid(int pid) async {
+    try {
+      final int? state = await _cloneChannel
+          .invokeMethod<int>('setClonePid', {'pid': pid})
+          .timeout(const Duration(seconds: 5), onTimeout: () => null);
+      if (state == null) return GitClonePidResult.failed;
+      return GitClonePidResult.fromCode(state);
+    } catch (e) {
+      debugPrint('Failed to register clone pid: $e');
+      return GitClonePidResult.failed;
+    }
+  }
+
+  /// Ends the given process tree from the native side and reports what really
+  /// happened, so callers can distinguish a refusal from a lost reply.
+  static Future<GitCloneTerminateResult> terminateGitClonePid(int pid) async {
+    try {
+      final int? outcome = await _cloneChannel
+          .invokeMethod<int>('terminateClonePid', {'pid': pid})
+          .timeout(const Duration(seconds: 3), onTimeout: () => null);
+      if (outcome == null) return GitCloneTerminateResult.failed;
+      return GitCloneTerminateResult.fromCode(outcome);
+    } catch (e) {
+      debugPrint('Failed to terminate clone pid: $e');
+      return GitCloneTerminateResult.failed;
+    }
+  }
+
+  /// Tells whether the service terminated git, so the caller can explain why.
+  static Future<bool> consumeGitCloneAborted() async {
+    try {
+      final bool? aborted = await _cloneChannel
+          .invokeMethod<bool>('consumeCloneAborted')
+          .timeout(const Duration(seconds: 3), onTimeout: () => null);
+      return aborted ?? false;
+    } catch (e) {
+      debugPrint('Failed to read clone abort state: $e');
+      return false;
     }
   }
 
