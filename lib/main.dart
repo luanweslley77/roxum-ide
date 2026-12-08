@@ -9,6 +9,7 @@ import 'bloc/repo_bloc/repo_bloc.dart';
 import 'bloc/ui_bloc/ui_bloc.dart';
 import 'ui/pages/start_screen.dart';
 import 'ui/widgets/system_edge_gesture_guard.dart';
+import 'package:roxum/utils/constants.dart';
 import 'utils/functions.dart';
 import 'utils/themes.dart';
 import 'terminal/terminal.dart';
@@ -16,6 +17,11 @@ import 'terminal/terminal.dart';
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await migrateSharedStorageRoots();
+  // A clone killed mid-flight leaves its staging tree behind; the directory
+  // name is fixed, so one removal at startup keeps it from accumulating. It is
+  // started here and awaited by the first clone, which keeps a big tree off the
+  // path to the first frame.
+  startStaleCloneStagingCleanup(projectDir);
   final recent = await getRecent();
   final appTheme = await getAppTheme();
   final codeForgeConfig = await getCodeForgeConfig();

@@ -47,6 +47,10 @@ android {
 
     // -----------------------------------------------------------------
     sourceSets {
+        // Kotlin tests live here; AGP only scans src/test/java by default.
+        getByName("test") {
+            java.srcDir("src/test/kotlin")
+        }
         getByName("debug") {
             assets.srcDir(debugBundles.get().asFile)
             jniLibs.srcDir(debugJniLibs.get().asFile)
@@ -147,6 +151,7 @@ kotlin {
 dependencies {
     implementation("androidx.documentfile:documentfile:1.0.1")
     implementation("com.google.android.play:feature-delivery:2.1.0")
+    testImplementation("junit:junit:4.13.2")
 }
 
 flutter {

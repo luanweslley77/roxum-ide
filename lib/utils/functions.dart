@@ -16,6 +16,7 @@ import 'package:flutter_archive/flutter_archive.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_web_auth_2/flutter_web_auth_2.dart';
 import 'package:percent_indicator/percent_indicator.dart';
+import 'package:roxum/utils/clone_guard.dart';
 import 'package:roxum/utils/themes.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:http/http.dart' as http;
@@ -341,38 +342,257 @@ Map<String, String> gitEnvs(String sharedPath) => {
   'ROXUM_SHARED_PATH': sharedPath,
 };
 
+/// Maximum bytes of stderr kept between reads; a progress line is far shorter.
+const _maxStderrBuffer = 8192;
+
+/// Line breaks used by git to separate progress updates.
+final _lineBreak = RegExp(r'[\r\n]');
+
+/// Control, bidi and invisible-format characters that must never reach a
+/// notification title.
+final _nonPrintable = RegExp(
+  r'[\x00-\x1f\x7f-\x9f'
+  r'\u061c\u200b-\u200f\u2028\u2029\u202a-\u202e'
+  r'\u2060-\u2069\u206a-\u206f\ufeff]',
+);
+
+/// Clones [url] into a directory named after the repository.
+///
+/// git runs in its own process group so the background service can end the
+/// whole clone with a single group signal, and it writes into a staging
+/// directory that is renamed only after a zero exit code. Success is the exit
+/// code: git creates `.git` before it is done, so its presence proves nothing.
 Future<void> cloneRepo(
   String location,
   String url,
   void Function(double progress) onProgress,
 ) async {
+  // The boot-time sweep may still be running; it owns the same fixed path.
+  final sweep = _stagingSweep;
+  if (sweep != null) await sweep;
   final sharedPath = await NativeChannel.getLibraryPath();
+  final name = safeRepoName(url);
+  final staging = Directory('$location/$cloneStagingName');
+  final target = Directory('$location/$name');
+  CloneGuard? guard;
+  _CloneProgress? progress;
+  // Only a clone whose git has been seen to exit may have its tree removed;
+  // otherwise a git that outlived the timeout could still be writing into it.
+  var exited = false;
 
-  final process = await Process.start(
-    '$binDir/git',
-    ['clone', '--progress', url],
-    workingDirectory: location,
-    environment: gitEnvs(sharedPath),
-  );
+  try {
+    if (name.isEmpty) throw Exception('git clone failed: invalid repository url');
+    // Inside the try: a guard opened here must be released by the finally even
+    // when the very next step throws.
+    guard = await CloneGuard.begin(_repoLabel(url));
+    progress = _CloneProgress(onProgress, guard.progress);
+    // A leftover staging tree is always idle here: the previous clone waited
+    // for its wrapper to exit before returning, so nothing is writing.
+    await _deleteIfExists(staging);
 
-  final progressRegex = RegExp(
-    r'(Receiving objects|Resolving deltas|Compressing objects):\s+(\d+)%',
-  );
+    final process = await guard.spawn(
+      // An explicit directory keeps git from deriving the path itself, so the
+      // rename below cannot disagree with where git wrote.
+      gitPath: '$binDir/git',
+      workingDirectory: location,
+      arguments: ['clone', '--progress', url, staging.path],
+      environment: gitEnvs(sharedPath),
+      onStderr: progress.attach,
+    );
+    final exitCode = await guard.waitForExit(process);
+    exited = true;
+    await guard.checkSuccess(exitCode);
 
-  process.stderr.listen((data) {
-    final text = String.fromCharCodes(data);
+    // Publish only a finished clone. The rename fails rather than replacing an
+    // existing directory, so user data is never destroyed by a clone.
+    await staging.rename(target.path);
 
-    final match = progressRegex.firstMatch(text);
-    if (match != null) {
-      final percent = double.parse(match.group(2)!);
-      onProgress(percent / 100);
-    }
-  });
-
-  final exitCode = await process.exitCode;
-  if (exitCode != 0) {
-    throw Exception('git clone failed with exit code $exitCode');
+    // After the rename: the bar must not reach 100% for a tree that was never
+    // published, and stderr can still report less than 100% after git exits.
+    progress.complete();
+    return;
+  } catch (_) {
+    // The tree is garbage either way; it is only removed once git is known to
+    // have stopped writing, and the startup sweep takes the rest.
+    if (exited) await _deleteIfExists(staging);
+    rethrow;
+  } finally {
+    await progress?.cancel();
+    // Releases the service, which is what ends the group of a failed clone.
+    await guard?.end();
   }
+}
+
+/// Removes a staging directory a killed clone left behind.
+///
+/// The sweep can be expensive (a full repository), so it is started at boot
+/// without blocking the first frame; [cloneRepo] awaits it before touching the
+/// same path, so a clone can never race the removal.
+Future<void> startStaleCloneStagingCleanup(String location) {
+  _stagingSweep ??= _deleteIfExists(Directory('$location/$cloneStagingName'));
+  return _stagingSweep!;
+}
+
+Future<void>? _stagingSweep;
+
+Future<void> _deleteIfExists(Directory directory) async {
+  try {
+    if (await directory.exists()) await directory.delete(recursive: true);
+  } catch (e) {
+    debugPrint('Could not remove ${directory.path}: $e');
+  }
+}
+
+/// Relays git's phase updates onto one progress bar.
+class _CloneProgress {
+  _CloneProgress(this._onProgress, this._onService);
+
+  final void Function(double) _onProgress;
+  final Future<void> Function(double) _onService;
+  final StringBuffer _pending = StringBuffer();
+  StreamSubscription<List<int>>? _subscription;
+  var _lastProgress = 0.0;
+  var _lastPercent = -1;
+
+  /// `remote:` lines report their own phases, so updates anchor to a line start.
+  static final _pattern = RegExp(
+    r'(?:^|[\r\n])(Receiving objects|Resolving deltas|Compressing objects):\s+(\d+)%',
+  );
+
+  void attach(Stream<List<int>> stderr) {
+    // A multi-byte character can be split across two reads, so decode through a
+    // chunked converter: a per-chunk decode would turn both halves into U+FFFD.
+    final decoder = const Utf8Decoder(allowMalformed: true)
+        .startChunkedConversion(_Sink(_onData));
+    _subscription = stderr.listen(decoder.add, onError: (Object e) {
+      debugPrint('Clone stderr stream failed: $e');
+    });
+  }
+
+  Future<void> cancel() async {
+    try {
+      await _subscription?.cancel();
+    } catch (e) {
+      debugPrint('Could not cancel clone stderr: $e');
+    }
+  }
+
+  /// Forces the bar to the end; git may exit before its last update arrives.
+  void complete() {
+    if (_lastProgress >= 1.0) return;
+    _lastProgress = 1.0;
+    // Same reasoning as the live path: a throwing caller must not fail a clone
+    // that already succeeded.
+    try {
+      _onProgress(1.0);
+    } catch (e) {
+      debugPrint('Clone progress callback failed at completion: $e');
+    }
+    unawaited(_onService(1.0));
+  }
+
+  void _onData(String text) {
+    // git separates updates with \r and may split one across chunks, so keep
+    // the trailing partial segment for the next event.
+    _pending.write(text);
+    var buffer = _pending.toString();
+    // A hostile or verbose remote can emit long lines without a break; keep
+    // only the tail so parsing stays bounded.
+    if (buffer.length > _maxStderrBuffer) {
+      buffer = buffer.substring(buffer.length - _maxStderrBuffer);
+      _pending
+        ..clear()
+        ..write(buffer);
+    }
+    final lastBreak = buffer.lastIndexOf(_lineBreak);
+    if (lastBreak < 0) return;
+
+    final chunk = buffer.substring(0, lastBreak);
+    _pending
+      ..clear()
+      ..write(buffer.substring(lastBreak + 1));
+
+    // Keep the newest update in the chunk, since earlier ones are stale.
+    final matches = _pattern.allMatches(chunk);
+    if (matches.isEmpty) return;
+
+    final match = matches.last;
+    final overall = _overallProgress(match.group(1)!, double.parse(match.group(2)!));
+    if (overall <= _lastProgress) return;
+
+    _lastProgress = overall;
+    // The caller's callback is not trusted: a throw here would surface as an
+    // uncaught async error and skip the notification update below.
+    try {
+      _onProgress(overall);
+    } catch (e) {
+      debugPrint('Clone progress callback failed: $e');
+    }
+
+    final percent = (overall * 100).round();
+    if (percent != _lastPercent) {
+      _lastPercent = percent;
+      unawaited(_onService(overall));
+    }
+  }
+}
+
+/// Adapter that lets a chunked UTF-8 decoder feed the progress parser.
+class _Sink implements Sink<String> {
+  _Sink(this._onText);
+
+  final void Function(String) _onText;
+
+  @override
+  void add(String data) => _onText(data);
+
+  @override
+  void close() {}
+}
+
+/// git reports each phase from 0 to 100%, so map them onto one bar.
+double _overallProgress(String phase, double percent) {
+  final fraction = (percent / 100).clamp(0.0, 1.0);
+  return switch (phase) {
+    'Compressing objects' => fraction * 0.10,
+    'Resolving deltas' => 0.90 + fraction * 0.10,
+    _ => 0.10 + fraction * 0.80,
+  };
+}
+
+/// Repository name safe to show on the lock screen.
+@visibleForTesting
+String repoLabelForTesting(String url) => _repoLabel(url);
+
+String _repoLabel(String url) {
+  // Strip userinfo from the raw string first: credentials may themselves
+  // contain '?' or '#', which would otherwise be cut before the rule sees
+  // them. Covers scheme URLs and scp-style remotes (user:token@host:org/repo).
+  var sanitized = url.replaceFirstMapped(
+    RegExp(r'^([a-zA-Z][\w+.-]*://)?[^/]*@'),
+    (match) => match.group(1) ?? '',
+  );
+  // Query strings and fragments may carry tokens.
+  sanitized = sanitized.split('#').first.split('?').first;
+
+  final uri = Uri.tryParse(sanitized);
+  final segments = uri?.pathSegments.where((segment) => segment.isNotEmpty);
+
+  var name = segments != null && segments.isNotEmpty
+      ? segments.last
+      : (uri?.host.isNotEmpty == true ? uri!.host : extractRepoName(sanitized));
+
+  // pathSegments percent-decodes, so a crafted path could inject control or
+  // bidi characters that spoof the notification; keep printable LTR text only.
+  name = name.replaceAll(_nonPrintable, '');
+
+  final trimmed = name.endsWith('.git')
+      ? name.substring(0, name.length - 4)
+      : name;
+  if (trimmed.isEmpty) return 'repository';
+  // Count runes, not UTF-16 units, so a surrogate pair is never split.
+  if (trimmed.runes.length <= 60) return trimmed;
+  return String.fromCharCodes(trimmed.runes.take(60));
 }
 
 Future<void> initRepo(String workspacePath) async {
@@ -1575,6 +1795,9 @@ Future<void> clearGitCredentials() async {
 
 String extractRepoName(String url) {
   url = url.replaceFirst(RegExp(r'^(https?://|git@)'), '');
+  // A pasted URL often ends with a separator; without this the last segment is
+  // empty and a name git itself would have derived becomes a rejection.
+  url = url.replaceFirst(RegExp(r'[/:]+$'), '');
   final parts = url.split(RegExp(r'[:/]'));
   if (parts.isEmpty) return '';
   String repoName = parts.last;
@@ -1583,6 +1806,21 @@ String extractRepoName(String url) {
   }
 
   return repoName;
+}
+
+/// [extractRepoName] restricted to a name that is safe to use as a directory.
+///
+/// The result becomes a path component, so `.`/`..`, path separators and the
+/// staging name itself are rejected rather than sanitised: a clone that cannot
+/// name its destination must fail instead of writing outside [location].
+String safeRepoName(String url) {
+  final name = extractRepoName(url);
+  if (name.isEmpty || name == '.' || name == '..') return '';
+  if (name.contains('/') || name.contains('\\') || name.contains('\u0000')) {
+    return '';
+  }
+  if (name == cloneStagingName) return '';
+  return name;
 }
 
 Future<File?> pickFile() async {
