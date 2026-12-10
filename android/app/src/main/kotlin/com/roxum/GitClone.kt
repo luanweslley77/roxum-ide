@@ -2,6 +2,7 @@ package com.roxum
 
 import android.content.Context
 import android.content.pm.ApplicationInfo
+import android.os.Build
 import android.provider.Settings
 import android.system.Os
 import android.system.OsConstants
@@ -21,6 +22,28 @@ import java.nio.file.attribute.BasicFileAttributes
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.roundToInt
+
+/**
+ * Directory holding the bundled tool libraries (`libloader.so`, `libgit.so`, ...).
+ *
+ * Normally that is the primary ABI's native library directory. When it has no
+ * `libloader.so` - an x86_64 build carrying the ARM64 tools, extracted by
+ * legacy packaging next to the x86_64 libs - fall back to the sibling
+ * directory of a supported ABI that does contain it. Executing those tools
+ * then relies on the platform's native-bridge translation (present on the
+ * x86_64 emulator); without a bridge the exec fails exactly as it would
+ * with the files simply missing, so this never makes a device worse.
+ */
+internal object ToolLibraryPath {
+    fun resolve(app: ApplicationInfo): String {
+        val nativeDir = app.nativeLibraryDir ?: return ""
+        if (File(nativeDir, "libloader.so").exists()) return nativeDir
+        val parent = File(nativeDir).parent ?: return nativeDir
+        return Build.SUPPORTED_ABIS.firstOrNull { abi ->
+            File(parent, "$abi/libloader.so").exists()
+        }?.let { File(parent, it).path } ?: nativeDir
+    }
+}
 
 internal sealed interface CloneResult {
     data class Ready(val path: String, val existing: Boolean) : CloneResult
@@ -306,7 +329,7 @@ internal class GitClone(
     private fun runGit(app: ApplicationInfo, parent: File, staging: Path, progress: (Double) -> Unit): Int? {
         val base = app.dataDir
         val bin = "$base/bin"
-        val shared = app.nativeLibraryDir
+        val shared = ToolLibraryPath.resolve(app)
         val git = ProcessBuilder(
             "/system/bin/toybox", "setsid", "/system/bin/sh", "-c", supervisor,
             "roxum-git", "$bin/git", "clone", "--progress", "--", url, staging.toString(),
@@ -316,7 +339,10 @@ internal class GitClone(
                 put("HOME", "$base/Home")
                 put("GIT_EXEC_PATH", "$bin/git-core")
                 put("GIT_SSL_CAINFO", "$base/certs/cacert.pem")
-                put("LD_LIBRARY_PATH", "$shared:$base/lib")
+                put(
+                    "LD_LIBRARY_PATH",
+                    listOf(shared, "$base/lib").filter { it.isNotEmpty() }.joinToString(":"),
+                )
                 put("ROXUM_SHARED_PATH", shared)
                 put("GIT_TERMINAL_PROMPT", "0")
                 put("LC_ALL", "C")
