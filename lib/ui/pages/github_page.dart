@@ -13,6 +13,7 @@ import 'package:roxum/bloc/ui_bloc/ui_bloc.dart';
 import 'package:roxum/ui/pages/editor_page.dart';
 import 'package:roxum/utils/constants.dart';
 import 'package:roxum/utils/functions.dart';
+import 'package:roxum/cloning_button.dart';
 import 'package:roxum/utils/git_clone.dart';
 import 'package:roxum/utils/github_language_colors.dart';
 import 'package:roxum/utils/themes.dart';
@@ -159,113 +160,24 @@ class _GithubPageState extends State<GithubPage> {
     );
   }
 
-  Future<void> _cloneRepository(BuildContext context, Map<String, dynamic> repo, AppTheme appTheme) async {
+  Future<void> _cloneRepository(
+    BuildContext context,
+    Map<String, dynamic> repo,
+    AppTheme appTheme,
+    void Function(double progress) onProgress,
+  ) async {
     String repoUrl = repo['clone_url'] as String;
     final repoName = repo['name'] as String;
-    final progressController = StreamController<double>.broadcast();
-    
+
     if (repo['private'] == true && _token != null) {
       repoUrl = repoUrl.replaceFirst('https://', 'https://$_token@');
     }
 
     final navigator = Navigator.of(context, rootNavigator: true);
-
-    final clone = GitClone(projectDir, repoUrl, progressController.add);
-    Route<dynamic>? cloningRoute;
-    showDialog(
-      context: context,
-      barrierDismissible: false,
-      builder: (dialogContext) {
-        cloningRoute = ModalRoute.of(dialogContext);
-        return PopScope(
-          canPop: false,
-          onPopInvokedWithResult: (didPop, _) {
-            if (!didPop) unawaited(clone.cancel());
-          },
-          child: AlertDialog(
-            backgroundColor: appTheme.isDark ? const Color(0xff2b2b2b) : Colors.white,
-            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-            content: StreamBuilder<double>(
-              stream: progressController.stream,
-              initialData: 0.0,
-              builder: (context, snapshot) {
-                return Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    const SizedBox(height: 8),
-                    FaIcon(
-                      FontAwesomeIcons.github,
-                      size: 48,
-                      color: appTheme.selectScreenCardTextColor,
-                    ),
-                    const SizedBox(height: 20),
-                    Text(
-                      'Cloning Repository',
-                      style: TextStyle(
-                        color: appTheme.selectScreenCardTextColor,
-                        fontSize: 18,
-                        fontWeight: FontWeight.bold,
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    Text(
-                      repoName,
-                      style: TextStyle(
-                        color: appTheme.selectScreenCardTextColor.withValues(alpha: 0.7),
-                        fontSize: 14,
-                      ),
-                    ),
-                    const SizedBox(height: 24),
-                    Container(
-                      width: 200,
-                      height: 8,
-                      decoration: BoxDecoration(
-                        color: appTheme.isDark
-                          ? Colors.white.withValues(alpha: 0.1)
-                          : Colors.black.withValues(alpha: 0.1),
-                        borderRadius: BorderRadius.circular(4),
-                      ),
-                      child: Align(
-                        alignment: Alignment.centerLeft,
-                        child: Container(
-                          width: 200 * snapshot.data!.clamp(0.0, 1.0),
-                          height: 8,
-                          decoration: BoxDecoration(
-                            color: const Color(0xff238636),
-                            borderRadius: BorderRadius.circular(4),
-                          ),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(height: 12),
-                    Text(
-                      '${(snapshot.data! * 100).toStringAsFixed(0)}%',
-                      style: TextStyle(
-                        color: appTheme.selectScreenCardTextColor.withValues(alpha: 0.6),
-                        fontSize: 13,
-                      ),
-                    ),
-                  ],
-                );
-              },
-            ),
-          ),
-        );
-      },
-    );
-
-    Future<void> closeCloningDialog() async {
-      if (cloningRoute == null && navigator.mounted) {
-        await WidgetsBinding.instance.endOfFrame;
-      }
-      if (navigator.mounted && cloningRoute?.isActive == true) {
-        navigator.removeRoute(cloningRoute!);
-      }
-    }
+    final clone = GitClone(projectDir, repoUrl, onProgress);
 
     try {
       final result = await clone.result;
-      await closeCloningDialog();
       if (!context.mounted) return;
       if (result == null) return;
 
@@ -279,21 +191,25 @@ class _GithubPageState extends State<GithubPage> {
       }
       await Future.delayed(Duration(milliseconds: result.existing ? 500 : 300));
       if (!context.mounted) return;
-      await navigator.push(
-        PageRouteBuilder(
-          pageBuilder: (context, animation, secondaryAnimation) => EditorPage(
-            rootDir: result.path,
-            isCloned: true,
-            languageDetails: null,
-            isProject: true,
+
+      if (navigator.mounted) navigator.pop();
+      if (!navigator.mounted) return;
+      unawaited(
+        navigator.push(
+          PageRouteBuilder(
+            pageBuilder: (context, animation, secondaryAnimation) => EditorPage(
+              rootDir: result.path,
+              isCloned: true,
+              languageDetails: null,
+              isProject: true,
+            ),
+            transitionsBuilder: (context, animation, secondaryAnimation, child) {
+              return SizeTransition(sizeFactor: animation, child: child);
+            },
           ),
-          transitionsBuilder: (context, animation, secondaryAnimation, child) {
-            return SizeTransition(sizeFactor: animation, child: child);
-          },
         ),
       );
     } catch (e) {
-      await closeCloningDialog();
       if (!context.mounted) return;
       _showErrorDialog(
         context,
@@ -301,8 +217,6 @@ class _GithubPageState extends State<GithubPage> {
         e is PlatformException ? e.message ?? 'Clone failed' : 'Clone failed',
         appTheme,
       );
-    } finally {
-      await progressController.close();
     }
   }
 
@@ -1181,19 +1095,23 @@ class _GithubPageState extends State<GithubPage> {
             SizedBox(
               width: double.infinity,
               height: 52,
-              child: ElevatedButton.icon(
-                onPressed: () {
-                  Navigator.pop(context);
-                  _cloneRepository(context, repo, appTheme);
-                },
-                icon: const Icon(Icons.download_rounded),
-                label: const Text(
-                  'Clone Repository',
-                  style: TextStyle(
-                    fontSize: 16,
-                    fontWeight: FontWeight.w600,
-                  ),
+              child: CloningButton(
+                idleChild: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: const [
+                    Icon(Icons.download_rounded),
+                    SizedBox(width: 10),
+                    Text(
+                      'Clone Repository',
+                      style: TextStyle(
+                        fontSize: 16,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ],
                 ),
+                onStart: (onProgress) =>
+                    _cloneRepository(context, repo, appTheme, onProgress),
                 style: ElevatedButton.styleFrom(
                   backgroundColor: const Color(0xff238636),
                   foregroundColor: Colors.white,
