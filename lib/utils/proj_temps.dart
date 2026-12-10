@@ -136,10 +136,11 @@ class CLITemplates extends ProjectTemplates {
     _command = '$command ${_shellEscape(trimmed)}';
   }
 
-  EmbeddedTerminal runCommand(){
+  EmbeddedTerminal runCommand(String target){
     final commandToRun = 'cd ${_shellEscape(projectDir)} && $_command';
     return EmbeddedTerminal(
       projectDir: projectDir,
+      templatePath: target,
       args: ["-c", commandToRun],
     );
   }
