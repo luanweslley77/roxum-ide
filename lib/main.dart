@@ -5,17 +5,23 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:roxum/l10n/app_localizations.dart';
+import 'package:roxum/utils/constants.dart';
 import 'bloc/repo_bloc/repo_bloc.dart';
 import 'bloc/ui_bloc/ui_bloc.dart';
 import 'ui/pages/start_screen.dart';
 import 'ui/widgets/system_edge_gesture_guard.dart';
 import 'utils/functions.dart';
+import 'utils/git_clone.dart';
 import 'utils/themes.dart';
 import 'terminal/terminal.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await migrateSharedStorageRoots();
+  if (defaultTargetPlatform == TargetPlatform.android) {
+    await GitClone.watchVisibility();
+    unawaited(GitClone.discardAbandoned(projectDir));
+  }
   final recent = await getRecent();
   final appTheme = await getAppTheme();
   final codeForgeConfig = await getCodeForgeConfig();

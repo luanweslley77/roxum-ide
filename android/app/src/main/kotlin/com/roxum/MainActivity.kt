@@ -2,19 +2,24 @@ package com.roxum
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
+import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import android.util.Log
 import android.view.MotionEvent
 import android.view.Surface
 import android.view.View
 import android.view.ViewGroup
+import android.webkit.MimeTypeMap
 import androidx.annotation.NonNull
 import androidx.core.graphics.Insets
 import androidx.core.view.ViewCompat
@@ -48,7 +53,9 @@ class MainActivity : FlutterActivity() {
     private val PFD_CHANNEL = "roxum/pfd"
     private val PFD_EVENTS_CHANNEL = "roxum/pfd_events"
     private val SYSTEM_UI_CHANNEL = "roxum/system_ui"
-    private val PICK_DIR_REQUEST = 9001
+    private val CLONE_CHANNEL = "roxum/git_clone"
+    private val PICK_DOCUMENT_REQUEST = 9001
+    private val NOTIFICATION_PERMISSION_REQUEST = 9002
 
     private var immersiveNavigationEnabled = false
     private var imeVisible = false
@@ -58,6 +65,7 @@ class MainActivity : FlutterActivity() {
     private val applyNavigation = Runnable { applyImmersiveNavigation() }
 
     private var pendingSafResult: MethodChannel.Result? = null
+    private var cloneProgressSink: ((String, Double) -> Unit)? = null
     private var pfdEventSink: EventChannel.EventSink? = null
     private val pendingOpenFiles = Collections.synchronizedList(mutableListOf<String>())
     private lateinit var splitInstallService: SplitInstallService
@@ -230,15 +238,68 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    // Keep this list in sync with GeneratedPluginRegistrant: it is generated
+    // from pubspec.lock at build time and gitignored, so nothing verifies
+    // this hand-maintained copy automatically. Update both when adding or
+    // removing a plugin dependency.
+    private fun registerPluginsExceptUnsupportedLlama(flutterEngine: FlutterEngine) {
+        val plugins = flutterEngine.plugins
+        fun add(name: String, plugin: () -> io.flutter.embedding.engine.plugins.FlutterPlugin) {
+            try {
+                plugins.add(plugin())
+            } catch (e: Throwable) {
+                // Throwable, not Exception: a plugin whose native library is
+                // missing for this ABI throws LinkageError (e.g.
+                // UnsatisfiedLinkError) from its static initializer, which
+                // must not abort registration of the remaining plugins.
+                Log.e(TAG, "Error registering plugin $name", e)
+            }
+        }
+
+        add("android_file_picker") { com.mr.flutter.plugin.filepicker.FilePickerPlugin() }
+        add("android_intent_plus") { dev.fluttercommunity.plus.androidintent.AndroidIntentPlugin() }
+        add("flutter_archive") { com.kineapps.flutterarchive.FlutterArchivePlugin() }
+        add("flutter_file_downloader") { com.odehbros.flutter_file_downloader.FlutterFileDownloaderPlugin() }
+        add("flutter_secure_storage") { com.it_nomads.fluttersecurestorage.FlutterSecureStoragePlugin() }
+        add("flutter_web_auth_2") { com.linusu.flutter_web_auth_2.FlutterWebAuth2Plugin() }
+        add("jni") { com.github.dart_lang.jni.JniPlugin() }
+        add("jni_flutter") { com.github.dart_lang.jni_flutter.JniFlutterPlugin() }
+        if (hasLlamaNativeLibrary()) {
+            add("llama_flutter_android") { com.write4me.llama_flutter_android.LlamaFlutterAndroidPlugin() }
+        } else {
+            Log.w(TAG, "Skipping llama_flutter_android: libllama_jni.so not available")
+        }
+        add("open_file_android") { com.crazecoder.openfile.OpenFilePlugin() }
+        add("shared_preferences_android") { io.flutter.plugins.sharedpreferences.SharedPreferencesPlugin() }
+        add("url_launcher_android") { io.flutter.plugins.urllauncher.UrlLauncherPlugin() }
+        add("video_player_android") { io.flutter.plugins.videoplayer.VideoPlayerPlugin() }
+        add("zikzak_inappwebview_android") {
+            wtf.zikzak.zikzak_inappwebview_android.InAppWebViewFlutterPlugin()
+        }
+    }
+
+    private fun hasLlamaNativeLibrary(): Boolean {
+        // System.loadLibrary only searches the primary native library dir,
+        // never a sibling ABI dir, so that is the only place that counts.
+        val nativeDir = applicationInfo.nativeLibraryDir ?: return false
+        return File(nativeDir, "libllama_jni.so").exists()
+    }
+
     override fun configureFlutterEngine(@NonNull flutterEngine: FlutterEngine) {
-        super.configureFlutterEngine(flutterEngine)
+        // FlutterActivity.configureFlutterEngine() auto-registers every plugin.
+        // The llama plugin only ships an ARM64 native library; instantiating it
+        // on x86_64 throws UnsatisfiedLinkError from its static initializer and
+        // the generated registrant aborts before SharedPreferencesPlugin runs.
+        // Register the same set explicitly, skipping only llama when its
+        // native library is absent for the running ABI.
+        registerPluginsExceptUnsupportedLlama(flutterEngine)
 
         MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
             CORE_CHANNEL
         ).setMethodCallHandler { call, result ->
             when (call.method) {
-                "getLibraryPath" -> result.success(applicationInfo.nativeLibraryDir)
+                "getLibraryPath" -> result.success(ToolLibraryPath.resolve(applicationInfo))
                 "consumePendingOpenFiles" -> {
                     val files = pendingOpenFiles.toList()
                     pendingOpenFiles.clear()
@@ -250,6 +311,96 @@ class MainActivity : FlutterActivity() {
                 }
                 else ->
                     result.notImplemented()
+            }
+        }
+
+        EventChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            "$CLONE_CHANNEL/progress",
+        ).setStreamHandler(object : EventChannel.StreamHandler {
+            override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+                val sink: (String, Double) -> Unit = { id, progress ->
+                    events?.success(mapOf("id" to id, "progress" to progress))
+                }
+                cloneProgressSink = sink
+                GitCloneService.progressSink = sink
+            }
+
+            override fun onCancel(arguments: Any?) = detachCloneProgress()
+        })
+
+        EventChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            "$CLONE_CHANNEL/visibility",
+        ).setStreamHandler(object : EventChannel.StreamHandler {
+            override fun onListen(arguments: Any?, events: EventChannel.EventSink) {
+                val sink: (List<String>) -> Unit = { events.success(it) }
+                cloneVisibilitySink = sink
+                CloneVisibility.onChanged = sink
+                sink(CloneVisibility.snapshot(applicationContext))
+            }
+
+            override fun onCancel(arguments: Any?) = detachCloneVisibility()
+        })
+
+        MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            CLONE_CHANNEL,
+        ).setMethodCallHandler { call, result ->
+            when (call.method) {
+                "clone" -> {
+                    val id = call.argument<String>("id")
+                    val location = call.argument<String>("location")
+                    val url = call.argument<String>("url")
+                    if (id.isNullOrEmpty() || location.isNullOrEmpty() || url.isNullOrEmpty()) {
+                        result.error("CLONE_FAILED", "Missing clone arguments", null)
+                    } else {
+                        val clone = GitClone(id, location, url) { outcome ->
+                            when (outcome) {
+                                is CloneResult.Ready -> result.success(
+                                    mapOf("path" to outcome.path, "existing" to outcome.existing),
+                                )
+                                is CloneResult.Failed -> result.error("CLONE_FAILED", outcome.message, null)
+                                CloneResult.Cancelled -> result.success(null)
+                            }
+                        }
+                        GitCloneService.start(applicationContext, clone)
+                        requestNotificationPermissionIfNeeded()
+                    }
+                }
+                "cancel" -> result.success(call.argument<String>("id")?.let(GitCloneService::cancel) ?: false)
+                "blockedPaths" -> {
+                    CloneVisibility.forgetMissing(applicationContext)
+                    result.success(CloneVisibility.snapshot(applicationContext))
+                }
+                "visiblePaths", "acquirePaths" -> {
+                    val paths = call.argument<List<String>>("paths").orEmpty()
+                    try {
+                        if (call.method == "visiblePaths") {
+                            result.success(CloneVisibility.visible(applicationContext, paths))
+                        } else {
+                            val lease = CloneVisibility.acquire(applicationContext, paths)
+                            if (lease != null) cloneAccessLeases.add(lease)
+                            result.success(lease)
+                        }
+                    } catch (_: Exception) {
+                        result.error("CLONE_ACCESS", "Could not validate project paths", null)
+                    }
+                }
+                "releasePaths" -> {
+                    val lease = call.argument<Int>("lease")
+                    if (lease != null && cloneAccessLeases.remove(lease)) CloneVisibility.release(lease)
+                    result.success(null)
+                }
+                "discardAbandoned" -> {
+                    val location = call.argument<String>("location")
+                    if (!location.isNullOrEmpty()) {
+                        val app = applicationContext
+                        Thread({ GitClone.discardAbandoned(app, location) }, "roxum-clone-cleanup").start()
+                    }
+                    result.success(null)
+                }
+                else -> result.notImplemented()
             }
         }
 
@@ -303,13 +454,57 @@ class MainActivity : FlutterActivity() {
         ).setMethodCallHandler { call, result ->
             when (call.method) {
 
-                "pickSafDir" -> {
+                "pickSafDir", "pickSafFile" -> {
                     if (pendingSafResult != null) {
                         result.error("BUSY", "Picker already active", null)
                         return@setMethodCallHandler
                     }
                     pendingSafResult = result
-                    launchSafPicker()
+                    launchSafPicker(
+                        directory = call.method == "pickSafDir",
+                        writable = call.argument<Boolean>("writable") == true,
+                        initialDirectory = call.argument<String>("initialDirectory"),
+                    )
+                }
+
+                "importSafFile" -> {
+                    val uri = call.argument<String>("uri")?.let(Uri::parse)
+                    if (uri == null) {
+                        result.error("NO_URI", "Missing SAF uri", null)
+                        return@setMethodCallHandler
+                    }
+                    val progress = showProgressDialog("Importing file...")
+                    Thread {
+                        try {
+                            val path = importUriToAppFile(uri, progress, "Importing file...", replace = true)
+                                ?: throw IllegalStateException("Could not import the selected file")
+                            runOnUiThread { result.success(path) }
+                        } catch (e: Exception) {
+                            runOnUiThread { result.error("IMPORT_FAILED", e.message, null) }
+                        } finally {
+                            runOnUiThread { dismissProgressDialog(progress) }
+                        }
+                    }.start()
+                }
+
+                "exportSafFile" -> {
+                    val uri = call.argument<String>("uri")?.let(Uri::parse)
+                    val name = call.argument<String>("name")
+                    val bytes = call.argument<ByteArray>("bytes")
+                    if (uri == null || name.isNullOrEmpty() || bytes == null ||
+                        File(name).name != name || name == "." || name == ".."
+                    ) {
+                        result.error("BAD_ARGS", "A destination folder, filename and contents are required", null)
+                        return@setMethodCallHandler
+                    }
+                    Thread {
+                        try {
+                            val path = exportSafFile(uri, name, bytes)
+                            runOnUiThread { result.success(path) }
+                        } catch (e: Exception) {
+                            runOnUiThread { result.error("EXPORT_FAILED", e.message, null) }
+                        }
+                    }.start()
                 }
 
                 "cloneSafDir" -> {
@@ -345,12 +540,17 @@ class MainActivity : FlutterActivity() {
                     }
                     try {
                         val sourceUri = Uri.parse(uriStr)
-                        if (isDirectory) {
-                            val tree = DocumentFile.fromTreeUri(this, sourceUri)
-                                ?: throw IllegalArgumentException("Invalid SAF tree URI")
-                            syncDirectoryToTree(File(localPath), tree)
-                        } else {
-                            syncFileToUri(File(localPath), sourceUri)
+                        val lease = acquireSafPaths(sourceUri, localPath)
+                        try {
+                            if (isDirectory) {
+                                val tree = DocumentFile.fromTreeUri(this, sourceUri)
+                                    ?: throw IllegalArgumentException("Invalid SAF tree URI")
+                                syncDirectoryToTree(File(localPath), tree)
+                            } else {
+                                syncFileToUri(File(localPath), sourceUri)
+                            }
+                        } finally {
+                            CloneVisibility.release(lease)
                         }
                         result.success(true)
                     } catch (e: Exception) {
@@ -447,17 +647,59 @@ class MainActivity : FlutterActivity() {
         }
         splitInstallService.unregisterListener()
         pfdEventSink = null
+        detachCloneProgress()
+        detachCloneVisibility()
+        cloneAccessLeases.forEach(CloneVisibility::release)
+        cloneAccessLeases.clear()
         super.onDestroy()
     }
 
-    private fun launchSafPicker() {
-        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+    private fun detachCloneProgress() {
+        if (GitCloneService.progressSink === cloneProgressSink) GitCloneService.progressSink = null
+        cloneProgressSink = null
+    }
+
+    private var cloneVisibilitySink: ((List<String>) -> Unit)? = null
+    private val cloneAccessLeases = mutableSetOf<Int>()
+
+    private fun detachCloneVisibility() {
+        if (CloneVisibility.onChanged === cloneVisibilitySink) CloneVisibility.onChanged = null
+        cloneVisibilitySink = null
+    }
+
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
+                PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(
+                arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                NOTIFICATION_PERMISSION_REQUEST,
+            )
+        }
+    }
+
+    private fun launchSafPicker(directory: Boolean, writable: Boolean, initialDirectory: String?) {
+        val intent = Intent(if (directory) Intent.ACTION_OPEN_DOCUMENT_TREE else Intent.ACTION_OPEN_DOCUMENT).apply {
+            if (!directory) {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "*/*"
+            }
             addFlags(
                 Intent.FLAG_GRANT_READ_URI_PERMISSION or
                 Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
             )
+            if (writable) addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+            val base = Environment.getExternalStorageDirectory().toPath()
+            val initial = initialDirectory?.let { File(it).toPath().normalize() }
+            if (initial != null && initial.startsWith(base)) {
+                val uri = DocumentsContract.buildDocumentUri(
+                    "com.android.externalstorage.documents", "primary:${base.relativize(initial)}",
+                )
+                putExtra(DocumentsContract.EXTRA_INITIAL_URI, uri)
+            }
         }
-        startActivityForResult(intent, PICK_DIR_REQUEST)
+        startActivityForResult(intent, PICK_DOCUMENT_REQUEST)
     }
 
     override fun onActivityResult(
@@ -467,7 +709,7 @@ class MainActivity : FlutterActivity() {
     ) {
         super.onActivityResult(requestCode, resultCode, data)
 
-        if (requestCode != PICK_DIR_REQUEST) return
+        if (requestCode != PICK_DOCUMENT_REQUEST) return
 
         val result = pendingSafResult
         pendingSafResult = null
@@ -482,14 +724,33 @@ class MainActivity : FlutterActivity() {
             return
         }
 
-        contentResolver.takePersistableUriPermission(
-            uri,
-            Intent.FLAG_GRANT_READ_URI_PERMISSION
-        )
+        grantReadPermissionIfNeeded(data, uri)
 
         result.success(uri.toString())
     }
 
+    private fun acquireSafPaths(uri: Uri, vararg paths: String): Int =
+        CloneVisibility.acquire(applicationContext, paths.toList() + listOfNotNull(CloneVisibility.storagePath(uri)))
+            ?: throw IllegalStateException("This path is reserved for an unfinished clone")
+
+    private fun exportSafFile(treeUri: Uri, name: String, bytes: ByteArray): String {
+        val target = CloneVisibility.storagePath(treeUri)?.let { File(it, name).path }
+        val lease = CloneVisibility.acquire(applicationContext, listOfNotNull(target))
+            ?: throw IllegalStateException("This path is reserved for an unfinished clone")
+        try {
+            val tree = DocumentFile.fromTreeUri(this, treeUri)
+                ?: throw IllegalArgumentException("Invalid SAF tree URI")
+            val extension = name.substringAfterLast('.', "").lowercase()
+            val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension) ?: "application/octet-stream"
+            val file = tree.createFile(mime, name) ?: throw IllegalStateException("Could not create the export")
+            val output = contentResolver.openOutputStream(file.uri)
+                ?: throw IllegalStateException("Could not open the export")
+            output.use { it.write(bytes) }
+            return file.uri.toString()
+        } finally {
+            CloneVisibility.release(lease)
+        }
+    }
 
     private fun cloneSafDir(treeUri: Uri, progress: ProgressDialogHandle): String {
         val src = DocumentFile.fromTreeUri(this, treeUri)
@@ -499,19 +760,23 @@ class MainActivity : FlutterActivity() {
         if (!projectsRoot.exists()) projectsRoot.mkdirs()
 
         val target = File(projectsRoot, src.name ?: "ImportedProject")
-        val totalBytes = calculateDocumentBytes(src)
-        val copiedBytes = AtomicLong(0L)
-        updateProgressDialog(progress, "Importing folder...", 0L, totalBytes)
-        copySafRecursive(src, target, progress, totalBytes, copiedBytes)
-        writeSourceMetadata(
-            File(target, ".roxum_source.json"),
-            treeUri.toString(),
-            src.name ?: target.name,
-            "directory",
-            target.absolutePath,
-        )
-
-        return target.absolutePath
+        val lease = acquireSafPaths(treeUri, target.absolutePath)
+        try {
+            val totalBytes = calculateDocumentBytes(src)
+            val copiedBytes = AtomicLong(0L)
+            updateProgressDialog(progress, "Importing folder...", 0L, totalBytes)
+            copySafRecursive(src, target, progress, totalBytes, copiedBytes)
+            writeSourceMetadata(
+                File(target, ".roxum_source.json"),
+                treeUri.toString(),
+                src.name ?: target.name,
+                "directory",
+                target.absolutePath,
+            )
+            return target.absolutePath
+        } finally {
+            CloneVisibility.release(lease)
+        }
     }
 
     private fun calculateDocumentBytes(src: DocumentFile): Long {
@@ -681,7 +946,7 @@ class MainActivity : FlutterActivity() {
                     } else {
                         "Importing shared file ${index + 1} of ${uris.size}..."
                     }
-                    val importedPath = importUriToAppFile(uri, progress, title)
+                    val importedPath = runCatching { importUriToAppFile(uri, progress, title) }.getOrNull()
                     if (importedPath != null) {
                         pendingOpenFiles.add(importedPath)
                     }
@@ -706,21 +971,26 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    private fun importUriToAppFile(uri: Uri, progress: ProgressDialogHandle, title: String): String? {
+    private fun importUriToAppFile(
+        uri: Uri, progress: ProgressDialogHandle, title: String, replace: Boolean = false,
+    ): String? {
         val targetRoot = File("/storage/emulated/0/Android/media/$packageName/Files")
         if (!targetRoot.exists()) targetRoot.mkdirs()
 
         val preferredName = queryDisplayName(uri)
             ?: uri.lastPathSegment
             ?: "shared_file"
-        val sanitizedName = preferredName.replace('/', '_')
-        val targetFile = buildUniqueFile(targetRoot, sanitizedName)
+        val sanitizedName = preferredName.replace('/', '_').takeUnless { it.isBlank() || it == "." || it == ".." }
+            ?: "shared_file"
+        val targetFile = if (replace) File(targetRoot, sanitizedName) else buildUniqueFile(targetRoot, sanitizedName)
+        val metadata = File("${targetFile.absolutePath}.roxum_source.json")
+        val lease = acquireSafPaths(uri, targetFile.absolutePath, metadata.absolutePath)
         val totalBytes = queryUriSize(uri)
 
         return try {
             copyUriToFile(uri, targetFile, progress, title, totalBytes) ?: return null
             writeSourceMetadata(
-                File("${targetFile.absolutePath}.roxum_source.json"),
+                metadata,
                 uri.toString(),
                 sanitizedName,
                 "file",
@@ -729,6 +999,8 @@ class MainActivity : FlutterActivity() {
             targetFile.absolutePath
         } catch (_: Exception) {
             null
+        } finally {
+            CloneVisibility.release(lease)
         }
     }
 
