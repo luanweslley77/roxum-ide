@@ -7,7 +7,7 @@ import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 import 'package:roxum/l10n/app_localizations.dart';
 import 'package:font_awesome_flutter/font_awesome_flutter.dart';
-import 'package:percent_indicator/percent_indicator.dart';
+import 'package:roxum/cloning_button.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:path/path.dart' as path;
 import 'package:roxum/bloc/repo_bloc/repo_bloc.dart';
@@ -174,23 +174,12 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     GitClone clone,
     String repoName,
     BuildContext context,
-    StreamController<double> progressController,
-    ValueNotifier<Route<dynamic>?> cloningRoute,
   ) async {
     final l10n = AppLocalizations.of(context)!;
     final navigator = Navigator.of(context, rootNavigator: true);
 
-    Future<void> closeCloningDialog() async {
-      if (cloningRoute.value == null && navigator.mounted) {
-        await WidgetsBinding.instance.endOfFrame;
-      }
-      final route = cloningRoute.value;
-      if (navigator.mounted && route?.isActive == true) navigator.removeRoute(route!);
-    }
-
     try {
       final result = await clone.result;
-      await closeCloningDialog();
       if (!context.mounted) return;
       if (result == null) return;
 
@@ -206,76 +195,75 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         if (!context.mounted) return;
       }
 
-      Navigator.of(context).push(
-        PageRouteBuilder(
-          pageBuilder: (context, animation, secondaryAnimation) => EditorPage(
-            rootDir: result.path,
-            isCloned: true,
-            isProject: true,
-            languageDetails: null,
+      if (navigator.mounted) navigator.pop();
+      if (!navigator.mounted) return;
+      unawaited(
+        navigator.push(
+          PageRouteBuilder(
+            pageBuilder: (context, animation, secondaryAnimation) => EditorPage(
+              rootDir: result.path,
+              isCloned: true,
+              isProject: true,
+              languageDetails: null,
+            ),
+            transitionsBuilder: (context, animation, secondaryAnimation, child) {
+              return SizeTransition(sizeFactor: animation, child: child);
+            },
           ),
-          transitionsBuilder: (context, animation, secondaryAnimation, child) {
-            return SizeTransition(sizeFactor: animation, child: child);
-          },
         ),
       );
     } catch (e) {
-      await closeCloningDialog();
       if (!context.mounted) return;
       showDialog(
-          context: context,
-          builder: (_) => Dialog(
-            backgroundColor: context.read<AppThemeBloc>().state.appTheme.isDark
+        context: context,
+        builder: (_) => Dialog(
+          backgroundColor: context.read<AppThemeBloc>().state.appTheme.isDark
               ? const Color(0xff2b2b2b)
               : const Color.fromARGB(255, 240, 240, 240),
-            child: Container(
-              width: 300,
-              padding: const EdgeInsets.all(20),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(Icons.info_outline, color: Colors.red, size: 48),
-                  const SizedBox(height: 16),
-                  Text(
-                    l10n.failedToCloneRepo,
-                    style: TextStyle(
-                      color: context
+          child: Container(
+            width: 300,
+            padding: const EdgeInsets.all(20),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(Icons.info_outline, color: Colors.red, size: 48),
+                const SizedBox(height: 16),
+                Text(
+                  l10n.failedToCloneRepo,
+                  style: TextStyle(
+                    color: context
                         .read<AppThemeBloc>()
                         .state
                         .appTheme
                         .selectScreenCardTextColor,
-                      fontSize: 18,
-                      fontWeight: FontWeight.bold,
-                    ),
+                    fontSize: 18,
+                    fontWeight: FontWeight.bold,
                   ),
-                  const SizedBox(height: 8),
-                  Text(
-                    e is PlatformException ? e.message ?? l10n.failedToCloneRepo : l10n.failedToCloneRepo,
-                    style: TextStyle(
-                      color: context
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  e is PlatformException ? e.message ?? l10n.failedToCloneRepo : l10n.failedToCloneRepo,
+                  style: TextStyle(
+                    color: context
                         .read<AppThemeBloc>()
                         .state
                         .appTheme
                         .selectScreenCardTextColor,
-                    ),
-                    textAlign: TextAlign.center,
                   ),
-                  const SizedBox(height: 16),
-                  ElevatedButton(
-                    onPressed: () {
-                      Navigator.of(context).pop();
-                    },
-                    child: Text(l10n.ok),
-                  ),
-                ],
-              ),
+                  textAlign: TextAlign.center,
+                ),
+                const SizedBox(height: 16),
+                ElevatedButton(
+                  onPressed: () {
+                    Navigator.of(context).pop();
+                  },
+                  child: Text(l10n.ok),
+                ),
+              ],
             ),
           ),
-        );
-    } finally {
-      if (mounted) {
-        progressController.close();
-      }
+        ),
+      );
     }
   }
 
@@ -1338,119 +1326,15 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                                         ),
                                       ),
                                       const SizedBox(width: 12),
-                                      ElevatedButton(
-                                        onPressed: () async {
+                                      CloningButton(
+                                        onStart: (onProgress) async {
                                           if (!_cloneRepoKey.currentState!.validate()) return;
                                           final repoUrl = cloneController.text.trim();
                                           final repoName = extractRepoName(repoUrl);
-                                          Navigator.of(context).pop();
-                                          final progressController = StreamController<double>.broadcast();
-                                          final cloningRoute = ValueNotifier<Route<dynamic>?>(null);
-                                          final clone = GitClone(projectDir, repoUrl, progressController.add);
-                                          showDialog(
-                                            context: context,
-                                            barrierDismissible: false,
-                                            builder: (_) => _CloningPopScope(
-                                              cloningRoute: cloningRoute,
-                                              onCancel: () => unawaited(clone.cancel()),
-                                              child: Dialog(
-                                                backgroundColor: Colors.transparent,
-                                                child: Container(
-                                                  width: 350,
-                                                  padding: const EdgeInsets.all(24),
-                                                  decoration: BoxDecoration(
-                                                    gradient: LinearGradient(
-                                                      colors: appThemestate.appTheme.isDark
-                                                        ? [const Color(0xff2b2b2b), const Color(0xff1a1a1a)]
-                                                        : [const Color.fromARGB(255, 250, 250, 250), const Color.fromARGB(255, 240, 240, 240)],
-                                                      begin: Alignment.topLeft,
-                                                      end: Alignment.bottomRight,
-                                                    ),
-                                                    borderRadius: BorderRadius.circular(20),
-                                                    boxShadow: [
-                                                      BoxShadow(
-                                                        color: Colors.black.withValues(alpha: 0.3),
-                                                        blurRadius: 20,
-                                                        offset: const Offset(0, 10),
-                                                      ),
-                                                    ],
-                                                  ),
-                                                  child: StreamBuilder<double>(
-                                                    stream: progressController.stream,
-                                                    initialData: 0.0,
-                                                    builder: (context, snapshot) {
-                                                      final progress = snapshot.data ?? 0.0;
-                                                      return Column(
-                                                        mainAxisSize:MainAxisSize.min,
-                                                        children: [
-                                                          Container(
-                                                            padding: const EdgeInsets.all(16),
-                                                            decoration: BoxDecoration(
-                                                              color: const Color(0xff5090c8).withValues(alpha: 0.1),
-                                                              borderRadius: BorderRadius.circular(50),
-                                                            ),
-                                                            child: const Icon(
-                                                              Icons.file_download_outlined,
-                                                              color: Color(0xff5090c8),
-                                                              size: 32,
-                                                            ),
-                                                          ),
-                                                          const SizedBox(
-                                                            height: 20,
-                                                          ),
-                                                          Text(
-                                                            l10n.cloningRepository,
-                                                            style: TextStyle(
-                                                              color: appThemestate.appTheme.selectScreenCardTextColor,
-                                                              fontSize: 18,
-                                                              fontWeight: FontWeight.w600,
-                                                            ),
-                                                          ),
-                                                          const SizedBox(height: 8),
-                                                          Text(
-                                                            l10n.cloningMayTakeTime,
-                                                            style: TextStyle(
-                                                              color: Colors.grey[600],
-                                                              fontSize: 14,
-                                                            ),
-                                                          ),
-                                                          const SizedBox(
-                                                            height: 24,
-                                                          ),
-                                                          LinearPercentIndicator(
-                                                            percent: progress,
-                                                            progressColor: const Color(0xff5090c8),
-                                                            backgroundColor: appThemestate.appTheme.isDark
-                                                              ? Colors.white.withValues(alpha: 0.1)
-                                                              : Colors.black.withValues(alpha: 0.1),
-                                                            barRadius: const Radius.circular(20),
-                                                            lineHeight: 8,
-                                                            trailing: Padding(
-                                                              padding: const EdgeInsets.only(left: 10),
-                                                              child: Text(
-                                                                "${(progress * 100).toStringAsFixed(1)}%",
-                                                                style: TextStyle(
-                                                                  color: appThemestate.appTheme.selectScreenCardTextColor,
-                                                                  fontWeight: FontWeight.w500,
-                                                                ),
-                                                              ),
-                                                            ),
-                                                          ),
-                                                        ],
-                                                      );
-                                                    },
-                                                  ),
-                                                ),
-                                              ),
-                                            ),
-                                          );
-
                                           await _performClone(
-                                            clone,
+                                            GitClone(projectDir, repoUrl, onProgress),
                                             repoName,
                                             context,
-                                            progressController,
-                                            cloningRoute,
                                           );
                                         },
                                         style: ElevatedButton.styleFrom(
@@ -1465,7 +1349,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                                           ),
                                           elevation: 2,
                                         ),
-                                        child: const Text(
+                                        idleChild: const Text(
                                           'Clone',
                                           style: TextStyle(
                                             fontWeight: FontWeight.w600,
@@ -1869,30 +1753,6 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
           )
         );
       },
-    );
-  }
-}
-
-class _CloningPopScope extends StatelessWidget {
-  const _CloningPopScope({
-    required this.cloningRoute,
-    required this.onCancel,
-    required this.child,
-  });
-
-  final ValueNotifier<Route<dynamic>?> cloningRoute;
-  final VoidCallback onCancel;
-  final Widget child;
-
-  @override
-  Widget build(BuildContext context) {
-    cloningRoute.value = ModalRoute.of(context);
-    return PopScope(
-      canPop: false,
-      onPopInvokedWithResult: (didPop, _) {
-        if (!didPop) onCancel();
-      },
-      child: child,
     );
   }
 }
