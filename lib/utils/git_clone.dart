@@ -10,6 +10,49 @@ import 'package:path/path.dart' as path;
 const cloneStagingDirectoryName = '.roxum-clone-tmp';
 const clonePathUnavailable = 'This path is reserved for an unfinished clone.';
 
+/// Accepts the GitHub links people usually copy (repository pages, branch or
+/// file pages, pull requests, links without a scheme, SSH clone links) and
+/// turns them into the canonical HTTPS clone URL. Other URLs pass through.
+String normalizeCloneUrl(String input) {
+  var value = input.trim();
+  final lower = value.toLowerCase();
+  if (lower.startsWith('github.com/') || lower.startsWith('www.github.com/')) {
+    value = 'https://$value';
+  }
+  final ssh = RegExp(
+    r'^git@github\.com:([^/\s]+)/([^/\s]+?)(?:\.git)?/?$',
+    caseSensitive: false,
+  ).firstMatch(value);
+  if (ssh != null) {
+    return _githubCloneUrl(ssh.group(1)!, ssh.group(2)!) ?? value;
+  }
+  final uri = Uri.tryParse(value);
+  if (uri != null) {
+    final scheme = uri.scheme.toLowerCase();
+    final host = uri.host.toLowerCase();
+    final isGithub = host == 'github.com' || host == 'www.github.com';
+    if (isGithub &&
+        ((scheme == 'https' || scheme == 'http') && uri.userInfo.isEmpty ||
+            scheme == 'ssh')) {
+      final segments = uri.pathSegments.where((s) => s.isNotEmpty).toList();
+      if (segments.length >= 2) {
+        final normalized = _githubCloneUrl(segments[0], segments[1]);
+        if (normalized != null) return normalized;
+      }
+    }
+  }
+  return value;
+}
+
+String? _githubCloneUrl(String owner, String repository) {
+  var name = repository;
+  if (name.toLowerCase().endsWith('.git')) {
+    name = name.substring(0, name.length - 4);
+  }
+  if (owner.isEmpty || name.isEmpty) return null;
+  return 'https://github.com/$owner/$name.git';
+}
+
 class ClonePathLease {
   const ClonePathLease._(this._id);
 

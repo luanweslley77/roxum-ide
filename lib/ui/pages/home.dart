@@ -1663,7 +1663,7 @@ class _CloneRepositoryDialogState extends State<_CloneRepositoryDialog> {
 
   Future<void> _startClone(void Function(double) onProgress) async {
     if (!_formKey.currentState!.validate()) return;
-    final repoUrl = _controller.text.trim();
+    final repoUrl = normalizeCloneUrl(_controller.text);
     final repoName = extractRepoName(repoUrl);
     final clone = GitClone(projectDir, repoUrl, onProgress, name: repoName);
     await widget.onClone(clone, repoName, context);
