@@ -40,13 +40,11 @@ import android.widget.TextView
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
-import org.json.JSONObject
 import java.io.File
 import java.io.InputStream
 import java.io.FileOutputStream
 import java.io.OutputStream
 import java.util.Collections
-import java.util.concurrent.atomic.AtomicLong
 import com.google.android.play.core.splitcompat.SplitCompat
 
 class MainActivity : FlutterActivity() {
@@ -74,6 +72,8 @@ class MainActivity : FlutterActivity() {
     private var pfdEventSink: EventChannel.EventSink? = null
     private val pendingOpenFiles = Collections.synchronizedList(mutableListOf<String>())
     private lateinit var splitInstallService: SplitInstallService
+    private var folderImportDialog: ProgressDialogHandle? = null
+    private var closing = false
 
     private data class ProgressDialogHandle(
         val dialog: AlertDialog,
@@ -299,6 +299,7 @@ class MainActivity : FlutterActivity() {
         // native library is absent for the running ABI.
         registerPluginsExceptUnsupportedLlama(flutterEngine)
         PathAccess.registerHiddenSegment(GitClone.STAGING_NAME)
+        PathAccess.registerHiddenPrefix(FolderImportNames.STAGING_PREFIX)
 
         MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
@@ -535,21 +536,45 @@ class MainActivity : FlutterActivity() {
                         result.error("NO_URI", "Missing SAF uri", null)
                         return@setMethodCallHandler
                     }
-                    val progress = showProgressDialog("Importing folder...")
-                    Thread {
-                        try {
-                            val path = importSafDir(Uri.parse(uriStr), progress)
-                            runOnUiThread {
-                                dismissProgressDialog(progress)
-                                result.success(path)
+                    requestNotificationPermissionForImport()
+                    val dialog = showProgressDialog("Importing folder...")
+                    folderImportDialog = dialog
+                    val startError = FolderImportService.start(
+                        context = this,
+                        treeUri = Uri.parse(uriStr),
+                        onProgress = { copied, total ->
+                            if (!closing && folderImportDialog === dialog) {
+                                updateProgressDialog(dialog, "Importing folder...", copied, total)
                             }
-                        } catch (e: Exception) {
-                            runOnUiThread {
-                                dismissProgressDialog(progress)
-                                result.error("IMPORT_FAILED", e.message, null)
+                        },
+                        onResult = { outcome ->
+                            if (folderImportDialog === dialog) {
+                                dismissProgressDialog(dialog)
+                                folderImportDialog = null
                             }
+                            // The Dart isolate dies with the activity; a result
+                            // cancelled by closing the app has nowhere to go.
+                            if (!closing && !isDestroyed) {
+                                try {
+                                    when (outcome) {
+                                        is ImportResult.Imported -> result.success(outcome.path)
+                                        is ImportResult.Failed ->
+                                            result.error("IMPORT_FAILED", outcome.message, null)
+                                        ImportResult.Cancelled -> result.success(null)
+                                    }
+                                } catch (e: RuntimeException) {
+                                    Log.w(TAG, "Could not answer folder import", e)
+                                }
+                            }
+                        },
+                    )
+                    if (startError != null) {
+                        if (folderImportDialog === dialog) {
+                            dismissProgressDialog(dialog)
+                            folderImportDialog = null
                         }
-                    }.start()
+                        result.error("IMPORT_FAILED", startError, null)
+                    }
                 }
 
                 "syncImportedItem" -> {
@@ -663,12 +688,19 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        closing = true
         window.decorView.removeCallbacks(applyNavigation)
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
             window.decorView.setOnSystemUiVisibilityChangeListener(null)
         }
         splitInstallService.unregisterListener()
         pfdEventSink = null
+        folderImportDialog?.let { dismissProgressDialog(it) }
+        folderImportDialog = null
+        // Folder imports belong to the open app: closing the activity cancels
+        // the copy and removes its staging tree instead of leaving a background
+        // import with no caller to return the path to.
+        FolderImportService.abort()
         detachCloneProgress()
         detachPathAccessVisibility()
         pathAccessLeases.forEach(PathAccess::release)
@@ -698,6 +730,18 @@ class MainActivity : FlutterActivity() {
         // blocked in system settings.
         val channel = manager.getNotificationChannel(GitCloneService.CHANNEL_ID)
         return channel == null || channel.importance != NotificationManager.IMPORTANCE_NONE
+    }
+
+    private fun requestNotificationPermissionForImport() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
+                PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(
+                arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                NOTIFICATION_PERMISSION_REQUEST,
+            )
+        }
     }
 
     private fun promptNotificationPermissionIfNew(result: MethodChannel.Result) {
@@ -826,74 +870,6 @@ class MainActivity : FlutterActivity() {
             return file.uri.toString()
         } finally {
             PathAccess.release(lease)
-        }
-    }
-
-    private fun importSafDir(treeUri: Uri, progress: ProgressDialogHandle): String {
-        val src = DocumentFile.fromTreeUri(this, treeUri)
-            ?: throw IllegalArgumentException("Invalid SAF tree URI")
-
-        val projectsRoot = File("/storage/emulated/0/Android/media/$packageName/Projects")
-        if (!projectsRoot.exists()) projectsRoot.mkdirs()
-
-        val target = File(projectsRoot, src.name ?: "ImportedProject")
-        val lease = acquireSafPathLease(treeUri, target.absolutePath)
-        try {
-            val totalBytes = calculateDocumentBytes(src)
-            val copiedBytes = AtomicLong(0L)
-            updateProgressDialog(progress, "Importing folder...", 0L, totalBytes)
-            copySafRecursive(src, target, progress, totalBytes, copiedBytes)
-            writeSourceMetadata(
-                File(target, ".roxum_source.json"),
-                treeUri.toString(),
-                src.name ?: target.name,
-                "directory",
-                target.absolutePath,
-            )
-            return target.absolutePath
-        } finally {
-            PathAccess.release(lease)
-        }
-    }
-
-    private fun calculateDocumentBytes(src: DocumentFile): Long {
-        return if (src.isDirectory) {
-            src.listFiles().sumOf { calculateDocumentBytes(it) }
-        } else {
-            src.length().coerceAtLeast(0L)
-        }
-    }
-
-    private fun copySafRecursive(
-        src: DocumentFile,
-        dest: File,
-        progress: ProgressDialogHandle,
-        totalBytes: Long?,
-        copiedBytes: AtomicLong,
-    ) {
-        if (src.isDirectory) {
-            if (!dest.exists()) dest.mkdirs()
-            src.listFiles().forEach { child ->
-                val childDest = File(dest, child.name ?: "unknown")
-                copySafRecursive(child, childDest, progress, totalBytes, copiedBytes)
-            }
-        } else {
-            dest.parentFile?.let {
-                if (!it.exists()) it.mkdirs()
-            }
-            contentResolver.openInputStream(src.uri)?.use { input ->
-                dest.outputStream().use { output ->
-                    val buffer = ByteArray(256 * 1024)
-                    while (true) {
-                        val read = input.read(buffer)
-                        if (read < 0) break
-                        output.write(buffer, 0, read)
-                        val copied = copiedBytes.addAndGet(read.toLong())
-                        updateProgressDialog(progress, "Importing folder...", copied, totalBytes)
-                    }
-                    output.flush()
-                }
-            }
         }
     }
 
@@ -1230,26 +1206,6 @@ class MainActivity : FlutterActivity() {
         }
 
         output.flush()
-    }
-
-    private fun writeSourceMetadata(
-        metadataFile: File,
-        sourceUri: String,
-        name: String,
-        type: String,
-        localRootPath: String,
-    ) {
-        try {
-            metadataFile.parentFile?.mkdirs()
-            val payload = JSONObject()
-                .put("sourceUri", sourceUri)
-                .put("name", name)
-                .put("type", type)
-                .put("localRootPath", localRootPath)
-                .put("syncedAt", System.currentTimeMillis())
-            metadataFile.writeText(payload.toString())
-        } catch (_: Exception) {
-        }
     }
 
     private fun queryDisplayName(uri: Uri): String? {
