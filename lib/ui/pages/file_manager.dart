@@ -1,6 +1,8 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_archive/flutter_archive.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
@@ -10,6 +12,7 @@ import 'package:path/path.dart' as path;
 import '../../bloc/ui_bloc/ui_bloc.dart';
 import '../../utils/constants.dart';
 import '../../utils/functions.dart';
+import '../../utils/git_clone.dart';
 import '../../utils/languages.dart';
 import '../../utils/themes.dart';
 import 'editor_page.dart';
@@ -29,6 +32,7 @@ class FileManagerPage extends StatefulWidget {
 class _FileManagerPageState extends State<FileManagerPage> {
   late Directory _currentDir;
   bool _loading = true;
+  int _loadId = 0;
   List<FileSystemEntity> _entries = [];
 
   File _localMetadataFileForPath(String entityPath) {
@@ -40,8 +44,20 @@ class _FileManagerPageState extends State<FileManagerPage> {
   @override
   void initState() {
     super.initState();
+    GitClone.visibility.addListener(_visibilityChanged);
     _currentDir = Directory(widget.rootPath);
     _initialize();
+  }
+
+  @override
+  void dispose() {
+    GitClone.visibility.removeListener(_visibilityChanged);
+    super.dispose();
+  }
+
+  void _visibilityChanged() {
+    if (!_loading) setState(() {});
+    unawaited(_loadEntries());
   }
 
   Future<void> _initialize() async {
@@ -60,17 +76,23 @@ class _FileManagerPageState extends State<FileManagerPage> {
   }
 
   Future<void> _loadEntries() async {
-    if (!await _currentDir.exists()) {
-      await _currentDir.create(recursive: true);
+    final loadId = ++_loadId;
+    final directory = _currentDir;
+    final items = <FileSystemEntity>[];
+    try {
+      if ((await GitClone.visiblePaths([directory.path])).isNotEmpty &&
+          await directory.exists()) {
+        final entries = await directory.list(followLinks: false)
+            .where((entity) => !path.basename(entity.path).startsWith('.'))
+            .toList();
+        final visible = await GitClone.visiblePaths(entries.map((entity) => entity.path));
+        items.addAll(entries.where((entity) => visible.contains(entity.path)));
+      }
+    } on FileSystemException {
+      // The directory may disappear while it is being listed.
+    } on PlatformException {
+      // Do not display entries whose availability could not be checked.
     }
-
-    final items = await _currentDir
-        .list(followLinks: false)
-        .where((entity) {
-          final name = path.basename(entity.path);
-          return !name.startsWith('.roxum_') && !name.startsWith('.');
-        })
-        .toList();
 
     items.sort((a, b) {
       final aIsDir = a is Directory;
@@ -81,11 +103,26 @@ class _FileManagerPageState extends State<FileManagerPage> {
       return path.basename(a.path).toLowerCase().compareTo(path.basename(b.path).toLowerCase());
     });
 
-    if (!mounted) return;
+    if (!mounted || _currentDir != directory || loadId != _loadId) return;
     setState(() {
       _entries = items;
       _loading = false;
     });
+  }
+
+  Future<void> _withPathAccess(String target, Future<void> Function() action) async {
+    final lease = await GitClone.acquirePaths([target]);
+    if (lease == null) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text(clonePathUnavailable)));
+      }
+      return;
+    }
+    try {
+      if (mounted) await action();
+    } finally {
+      await lease.release();
+    }
   }
 
   bool _isAtRoot() {
@@ -366,7 +403,10 @@ class _FileManagerPageState extends State<FileManagerPage> {
     );
   }
 
-  Future<void> _downloadToStorage(FileSystemEntity entity) async {
+  Future<void> _downloadToStorage(FileSystemEntity entity) =>
+      _withPathAccess(entity.path, () => _exportEntity(entity));
+
+  Future<void> _exportEntity(FileSystemEntity entity) async {
     final l10n = AppLocalizations.of(context)!;
     final metadata = await _readSourceMetadata(entity);
     if (metadata != null && metadata['sourceUri'] is String && (metadata['sourceUri'] as String).isNotEmpty) {
@@ -446,14 +486,16 @@ class _FileManagerPageState extends State<FileManagerPage> {
     final name = await _promptForName(title: l10n.createFolder);
     if (name == null) return;
     final folder = Directory(path.join(_currentDir.path, name));
-    if (await folder.exists()) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(l10n.folderAlreadyExists)));
-      return;
-    }
-    await folder.create(recursive: true);
-    await _writeLocalMetadata(folder);
-    await _loadEntries();
+    await _withPathAccess(folder.path, () async {
+      if (await folder.exists()) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(l10n.folderAlreadyExists)));
+        return;
+      }
+      await folder.create(recursive: true);
+      await _writeLocalMetadata(folder);
+      await _loadEntries();
+    });
   }
 
   Future<void> _createFile() async {
@@ -461,20 +503,23 @@ class _FileManagerPageState extends State<FileManagerPage> {
     final name = await _promptForName(title: l10n.createFile);
     if (name == null) return;
     final file = File(path.join(_currentDir.path, name));
-    if (await file.exists()) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('File already exists.')),
-      );
-      return;
-    }
-    await file.parent.create(recursive: true);
-    await file.create(recursive: true);
-    await _writeLocalMetadata(file);
-    await _loadEntries();
+    await _withPathAccess(file.path, () async {
+      if (await file.exists()) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('File already exists.')),
+        );
+        return;
+      }
+      await file.parent.create(recursive: true);
+      await file.create(recursive: true);
+      await _writeLocalMetadata(file);
+      await _loadEntries();
+    });
   }
 
   Future<void> _openEntity(FileSystemEntity entity) async {
+    if ((await GitClone.visiblePaths([entity.path])).isEmpty || !mounted) return;
     if (entity is Directory) {
       setState(() {
         _currentDir = entity;
@@ -545,7 +590,10 @@ class _FileManagerPageState extends State<FileManagerPage> {
     );
   }*/
 
-  Future<void> _deleteEntity(FileSystemEntity entity) async {
+  Future<void> _deleteEntity(FileSystemEntity entity) =>
+      _withPathAccess(entity.path, () => _deleteAccessibleEntity(entity));
+
+  Future<void> _deleteAccessibleEntity(FileSystemEntity entity) async {
     try {
       if (entity is Directory) {
         await entity.delete(recursive: true);
@@ -653,6 +701,7 @@ class _FileManagerPageState extends State<FileManagerPage> {
   @override
   Widget build(BuildContext context) {
     final appTheme = context.watch<AppThemeBloc>().state.appTheme;
+    final visibleEntries = _entries.where((entry) => !GitClone.isHidden(entry.path)).toList();
     return Scaffold(
       appBar: AppBar(
         title: const Text('Mini File Manager'),
@@ -694,7 +743,7 @@ class _FileManagerPageState extends State<FileManagerPage> {
             Expanded(
               child: _loading
                 ? const Center(child: CircularProgressIndicator())
-                : _entries.isEmpty
+                : visibleEntries.isEmpty
                     ? Center(
                         child: Text(
                           'This folder is empty.',
@@ -702,10 +751,10 @@ class _FileManagerPageState extends State<FileManagerPage> {
                         ),
                       )
                     : ListView.separated(
-                        itemCount: _entries.length,
+                        itemCount: visibleEntries.length,
                         separatorBuilder: (_, _) => const SizedBox(height: 8),
                         itemBuilder: (context, index) {
-                          final entry = _entries[index];
+                          final entry = visibleEntries[index];
                           final isDir = entry is Directory;
                           final title = path.basename(entry.path);
                           return Material(

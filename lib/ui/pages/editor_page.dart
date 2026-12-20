@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -23,6 +24,7 @@ import '../../terminal/terminal.dart';
 import '../../utils/constants.dart';
 import '../../utils/languages.dart';
 import '../../utils/functions.dart';
+import '../../utils/git_clone.dart';
 import '../../utils/themes.dart';
 import 'mdview.dart';
 import 'webview.dart';
@@ -34,7 +36,7 @@ class DiagnosticsTickBloc extends Cubit<int> {
   void tick() => emit(state + 1);
 }
 
-class EditorPage extends StatefulWidget {
+class EditorPage extends StatelessWidget {
   final Language? languageDetails;
   final String rootDir;
   final File? file;
@@ -49,10 +51,78 @@ class EditorPage extends StatefulWidget {
   });
 
   @override
-  State<EditorPage> createState() => _EditorPageState();
+  Widget build(BuildContext context) => _EditorAccess(
+    key: ValueKey((rootDir, file?.path)),
+    paths: [rootDir, if (file != null) file!.path],
+    editor: _EditorPage(
+      languageDetails: languageDetails,
+      rootDir: rootDir,
+      isProject: isProject,
+      file: file,
+      isCloned: isCloned,
+    ),
+  );
 }
 
-class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, WidgetsBindingObserver {
+class _EditorAccess extends StatefulWidget {
+  const _EditorAccess({super.key, required this.paths, required this.editor});
+
+  final List<String> paths;
+  final Widget editor;
+
+  @override
+  State<_EditorAccess> createState() => _EditorAccessState();
+}
+
+class _EditorAccessState extends State<_EditorAccess> {
+  late final Future<ClonePathLease?> _access;
+
+  @override
+  void initState() {
+    super.initState();
+    _access = GitClone.acquirePaths(widget.paths);
+  }
+
+  @override
+  void dispose() {
+    unawaited(_access.then((lease) => lease?.release()));
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => FutureBuilder<ClonePathLease?>(
+    future: _access,
+    builder: (context, access) {
+      if (access.hasData) return widget.editor;
+      return Scaffold(
+        appBar: AppBar(),
+        body: Center(child: access.connectionState == ConnectionState.done
+            ? const Text(clonePathUnavailable)
+            : const CircularProgressIndicator()),
+      );
+    },
+  );
+}
+
+class _EditorPage extends StatefulWidget {
+  const _EditorPage({
+    required this.languageDetails,
+    required this.rootDir,
+    required this.isProject,
+    required this.file,
+    required this.isCloned,
+  });
+
+  final Language? languageDetails;
+  final String rootDir;
+  final File? file;
+  final bool isProject, isCloned;
+
+  @override
+  State<_EditorPage> createState() => _EditorPageState();
+}
+
+class _EditorPageState extends State<_EditorPage> with TickerProviderStateMixin, WidgetsBindingObserver {
   final createFileKey = GlobalKey<FormState>();
   final trasnformationController = TransformationController();
   final Map<CodeForgeController, String> _savedSnapshotByController = {};
@@ -60,6 +130,7 @@ class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, 
   final Map<CodeForgeController, VoidCallback> _diagnosticListeners = {};
   final Set<CodeForgeController> _dirtyControllers = {};
   final Map<CodeForgeController, int> _lastErrorCountByController = {};
+  final Set<ClonePathLease> _fileAccess = {};
   late final TextEditingController createFileController, findWordController;
   late final TextEditingController replaceWordController, apiUrlController;
   late final TabController apiTabController, paramTabController;
@@ -533,6 +604,16 @@ class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, 
       return;
     }
 
+    final lease = await GitClone.acquirePaths([file.path]);
+    if (!actionContext.mounted || !mounted) {
+      await lease?.release();
+      return;
+    }
+    if (lease == null) {
+      ScaffoldMessenger.of(actionContext).showSnackBar(const SnackBar(content: Text(clonePathUnavailable)));
+      return;
+    }
+    _fileAccess.add(lease);
     for (final editor in currentState) {
       editor.isActive = false;
     }
@@ -620,6 +701,9 @@ class _EditorPageState extends State<EditorPage> with TickerProviderStateMixin, 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    for (final lease in _fileAccess) {
+      unawaited(lease.release());
+    }
     for (final entry in _editorListeners.entries) {
       entry.key.removeListener(entry.value);
     }

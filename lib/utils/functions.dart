@@ -22,6 +22,7 @@ import 'package:http/http.dart' as http;
 import 'package:path/path.dart' as path;
 import '../terminal/terminal.dart';
 import '../utils/constants.dart';
+import 'git_clone.dart';
 import '../utils/languages.dart';
 
 const Set<String> supportedImageExtensions = {
@@ -226,7 +227,14 @@ Future<void> _remapRecentEntriesToSharedStorage() async {
 
 Future<bool> migrateSharedStorageRoots() async {
   var migrated = false;
-  migrated = await _migrateDirectoryRoot(_legacyProjectDir, projectDir) || migrated;
+  final lease = await GitClone.acquirePaths([projectDir]);
+  if (lease != null) {
+    try {
+      migrated = await _migrateDirectoryRoot(_legacyProjectDir, projectDir);
+    } finally {
+      await lease.release();
+    }
+  }
   migrated = await _migrateDirectoryRoot(_legacyTemplateDir, templateDir) || migrated;
   migrated = await _migrateDirectoryRoot(_legacyFilesDir, filesDir) || migrated;
 
@@ -337,43 +345,9 @@ Map<String, String> gitEnvs(String sharedPath) => {
   'HOME': homeDir,
   'GIT_EXEC_PATH': '$binDir/git-core',
   'GIT_SSL_CAINFO': '$certDir/cacert.pem',
-  'LD_LIBRARY_PATH': "$sharedPath:$libDir",
+  'LD_LIBRARY_PATH': [sharedPath, libDir].where((p) => p.isNotEmpty).join(':'),
   'ROXUM_SHARED_PATH': sharedPath,
 };
-
-Future<void> cloneRepo(
-  String location,
-  String url,
-  void Function(double progress) onProgress,
-) async {
-  final sharedPath = await NativeChannel.getLibraryPath();
-
-  final process = await Process.start(
-    '$binDir/git',
-    ['clone', '--progress', url],
-    workingDirectory: location,
-    environment: gitEnvs(sharedPath),
-  );
-
-  final progressRegex = RegExp(
-    r'(Receiving objects|Resolving deltas|Compressing objects):\s+(\d+)%',
-  );
-
-  process.stderr.listen((data) {
-    final text = String.fromCharCodes(data);
-
-    final match = progressRegex.firstMatch(text);
-    if (match != null) {
-      final percent = double.parse(match.group(2)!);
-      onProgress(percent / 100);
-    }
-  });
-
-  final exitCode = await process.exitCode;
-  if (exitCode != 0) {
-    throw Exception('git clone failed with exit code $exitCode');
-  }
-}
 
 Future<void> initRepo(String workspacePath) async {
   final sharedPath = await NativeChannel.getLibraryPath();
@@ -1574,7 +1548,14 @@ Future<void> clearGitCredentials() async {
 }
 
 String extractRepoName(String url) {
-  url = url.replaceFirst(RegExp(r'^(https?://|git@)'), '');
+  url = url.replaceFirstMapped(
+    RegExp(r'^([a-zA-Z][\w+.-]*://)?[^/]*@'),
+    (match) => match.group(1) ?? '',
+  );
+  url = url.split('#').first.split('?').first;
+  // A pasted URL often ends with a separator; without this the last segment is
+  // empty and a name git itself would have derived becomes a rejection.
+  url = url.replaceFirst(RegExp(r'[/:]+$'), '');
   final parts = url.split(RegExp(r'[:/]'));
   if (parts.isEmpty) return '';
   String repoName = parts.last;
@@ -1586,6 +1567,13 @@ String extractRepoName(String url) {
 }
 
 Future<File?> pickFile() async {
+  if (Platform.isAndroid) {
+    const saf = MethodChannel('roxum/saf');
+    final uri = await saf.invokeMethod<String>('pickSafFile');
+    if (uri == null) return null;
+    final imported = await saf.invokeMethod<String>('importSafFile', {'uri': uri});
+    return imported == null ? null : File(imported);
+  }
   final picked = await FilePicker.pickFile(
     type: FileType.custom,
   );
@@ -1633,6 +1621,19 @@ Future<String?> selectDir({
   required String fileName,
   required Uint8List bytes,
 }) async {
+  if (Platform.isAndroid) {
+    const saf = MethodChannel('roxum/saf');
+    final uri = await saf.invokeMethod<String>('pickSafDir', {
+      'writable': true,
+      'initialDirectory': initialDirectory,
+    });
+    if (uri == null) return null;
+    return saf.invokeMethod<String>('exportSafFile', {
+      'uri': uri,
+      'name': fileName,
+      'bytes': bytes,
+    });
+  }
   final uri = await FilePicker.saveFile(
     dialogTitle: dialogeTitle,
     fileName: fileName,
@@ -1648,31 +1649,39 @@ Future<File?> createFile(
   BuildContext context,
 ) async {
   final fileDir = Directory(dirPath);
-  if (!fileDir.existsSync()) {
-    await fileDir.create(recursive: true);
-  }
   final file = File("$dirPath/$filename");
-  if (!file.existsSync()) {
-    try {
-      await file.create(recursive: true);
-      return file;
-    } catch (e) {
-      if (context.mounted) {
-        showDialog(
-          context: context,
-          builder: (context) => AlertDialog(
-            content: Text(e.toString()),
-            title: const Text(
-              "Failed to open file",
-              style: TextStyle(color: Colors.grey, fontWeight: FontWeight.w300),
-            ),
-            backgroundColor: const Color(0xff2b2b2b),
-            icon: const Icon(Icons.error_outline),
-            iconColor: Colors.red[600],
-          ),
-        );
-      }
+  final lease = await GitClone.acquirePaths([file.path]);
+  if (lease == null) {
+    if (context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text(clonePathUnavailable)));
     }
+    return null;
+  }
+  try {
+    if (!fileDir.existsSync()) {
+      await fileDir.create(recursive: true);
+    }
+    if (!file.existsSync()) {
+      await file.create(recursive: true);
+    }
+  } catch (e) {
+    if (context.mounted) {
+      showDialog(
+        context: context,
+        builder: (context) => AlertDialog(
+          content: Text(e.toString()),
+          title: const Text(
+            "Failed to open file",
+            style: TextStyle(color: Colors.grey, fontWeight: FontWeight.w300),
+          ),
+          backgroundColor: const Color(0xff2b2b2b),
+          icon: const Icon(Icons.error_outline),
+          iconColor: Colors.red[600],
+        ),
+      );
+    }
+  } finally {
+    await lease.release();
   }
   return file;
 }

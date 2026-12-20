@@ -9,6 +9,7 @@ import 'package:roxum/utils/proj_temps.dart';
 import '../../bloc/ui_bloc/ui_bloc.dart';
 import '../../utils/constants.dart';
 import '../../utils/functions.dart';
+import '../../utils/git_clone.dart';
 import '../../utils/themes.dart';
 import 'downloads.dart';
 import '../widgets/small_widgets.dart';
@@ -32,8 +33,10 @@ class _ProjectScreenState extends State<ProjectScreen> {
   @override
   void initState() {
     super.initState();
+    GitClone.visibility.addListener(_refreshProjectList);
     _projectDirFuture = setupProjectDir();
     _projectDirFuture.then((_) {
+      if (!mounted) return;
       _startProjectDirWatcher();
       _refreshProjectList();
     });
@@ -41,6 +44,7 @@ class _ProjectScreenState extends State<ProjectScreen> {
 
   @override
   void dispose() {
+    GitClone.visibility.removeListener(_refreshProjectList);
     _projectDirWatcher?.cancel();
     _projectNameController.dispose();
     super.dispose();
@@ -71,13 +75,22 @@ class _ProjectScreenState extends State<ProjectScreen> {
       if (!await projectDir.exists()) {
         return [];
       }
-      final entities = await projectDir.list().toList();
-      final directories = entities.whereType<Directory>().toList();
+      final directories = await projectDir.list().where((item) => item is Directory).cast<Directory>().toList();
+      final visible = await GitClone.visiblePaths(directories.map((directory) => directory.path));
+      directories.removeWhere((directory) => !visible.contains(directory.path));
       directories.sort((a, b) => b.statSync().modified.compareTo(a.statSync().modified));
       return directories;
     } catch (e) {
       return [];
     }
+  }
+
+  Future<ClonePathLease?> _accessProjectPath(String target) async {
+    final lease = await GitClone.acquirePaths([target]);
+    if (lease == null && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text(clonePathUnavailable)));
+    }
+    return lease;
   }
 
   List<TemplateRequirement> _missingTemplateRequirements(CLITemplates template) {
@@ -233,8 +246,14 @@ class _ProjectScreenState extends State<ProjectScreen> {
                     onPressed: () async {
                       if (_projectNameController.text.trim().isNotEmpty) {
                         final actualProjectDir = Directory("$projectDir/${_projectNameController.text.trim()}");
-                        if (!actualProjectDir.existsSync()) {
-                          await actualProjectDir.create(recursive: true);
+                        final lease = await _accessProjectPath(actualProjectDir.path);
+                        if (lease == null) return;
+                        try {
+                          if (!actualProjectDir.existsSync()) {
+                            await actualProjectDir.create(recursive: true);
+                          }
+                        } finally {
+                          await lease.release();
                         }
                         if (context.mounted) {
                           Navigator.of(context).pop();
@@ -476,8 +495,15 @@ class _ProjectScreenState extends State<ProjectScreen> {
                                           child: Text(l10n.cancel)
                                         ),
                                         ElevatedButton(
-                                          onPressed: () {
-                                            dir.deleteSync(recursive: true);
+                                            onPressed: () async {
+                                              final lease = await _accessProjectPath(dir.path);
+                                              if (lease == null) return;
+                                              try {
+                                                await dir.delete(recursive: true);
+                                              } finally {
+                                                await lease.release();
+                                              }
+                                              if (!context.mounted) return;
                                             setState(() {
                                               _existingProjectsFuture = null;
                                             });
@@ -641,15 +667,25 @@ class _ProjectScreenState extends State<ProjectScreen> {
                                             ElevatedButton(
                                               onPressed: () async {
                                                 if(!_projectCreationKey.currentState!.validate()) return;
+                                                final projectName = _projectNameController.text.trim();
+                                                final dir = Directory(path.join(projectDir, projectName));
                                                 if(item is PlainTemplates){
-                                                  ScaffoldMessenger.of(context).showSnackBar(
-                                                    SnackBar(
-                                                      content: Text(_generating ? l10n.generate : l10n.generated),
-                                                      persist: true,
-                                                      elevation: 50,
-                                                    )
-                                                  );
-                                                  await item.generateContent(_projectNameController.text.trim());
+                                                  final lease = await _accessProjectPath(dir.path);
+                                                  if (lease == null) return;
+                                                  try {
+                                                    if (!context.mounted) return;
+                                                    ScaffoldMessenger.of(context).showSnackBar(
+                                                      SnackBar(
+                                                        content: Text(_generating ? l10n.generate : l10n.generated),
+                                                        persist: true,
+                                                        elevation: 50,
+                                                      )
+                                                    );
+                                                    await item.generateContent(projectName);
+                                                  } finally {
+                                                    await lease.release();
+                                                  }
+                                                  if (!context.mounted) return;
                                                   setState(() {
                                                     _generating = false;
                                                     Future.delayed(
@@ -662,7 +698,6 @@ class _ProjectScreenState extends State<ProjectScreen> {
                                                     );
                                                   });
                                                   if(context.mounted){
-                                                    final dir = Directory("$projectDir/${_projectNameController.text}");
                                                     Navigator.pop(context);
                                                     Navigator.of(context).push(
                                                       PageRouteBuilder(
@@ -682,22 +717,29 @@ class _ProjectScreenState extends State<ProjectScreen> {
                                                     return;
                                                   }
 
-                                                  Navigator.pop(context);
-                                                  item.name = _projectNameController.text.trim();
-                                                  await showDialog(
-                                                    context: context,
-                                                    builder: (ctx) => item.runCommand(),
-                                                  );
+                                                  final target = item.appendProjectName ? dir.path : projectDir;
+                                                  final lease = await _accessProjectPath(target);
+                                                  if (lease == null) return;
+                                                  try {
+                                                    if (!context.mounted) return;
+                                                    Navigator.pop(context);
+                                                    item.name = projectName;
+                                                    await showDialog(
+                                                      context: context,
+                                                      builder: (ctx) => item.runCommand(target),
+                                                    );
+                                                  } finally {
+                                                    await lease.release();
+                                                  }
 
                                                   if (item.openAfterCreate && context.mounted) {
-                                                    final newDir = Directory("$projectDir/${_projectNameController.text.trim()}");
                                                     WidgetsBinding.instance.addPostFrameCallback((_) {
                                                       if (!context.mounted) return;
                                                       try {
                                                         Navigator.of(context).push(
                                                           PageRouteBuilder(
                                                             pageBuilder: (context, animation, secondaryAnimation) =>
-                                                              EditorPage(rootDir: newDir.path, isCloned: true, isProject: true, languageDetails: null),
+                                                              EditorPage(rootDir: dir.path, isCloned: true, isProject: true, languageDetails: null),
                                                             transitionsBuilder: (context, animation, secondaryAnimation, child) {
                                                               return SizeTransition(sizeFactor: animation, child: child);
                                                             },
