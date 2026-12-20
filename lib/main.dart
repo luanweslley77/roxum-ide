@@ -9,7 +9,6 @@ import 'package:roxum/utils/constants.dart';
 import 'bloc/repo_bloc/repo_bloc.dart';
 import 'bloc/ui_bloc/ui_bloc.dart';
 import 'ui/pages/start_screen.dart';
-import 'ui/widgets/clone_status.dart';
 import 'ui/widgets/system_edge_gesture_guard.dart';
 import 'utils/functions.dart';
 import 'utils/git_clone.dart';
@@ -66,23 +65,19 @@ class MainApp extends StatefulWidget {
 class _MainAppState extends State<MainApp> with WidgetsBindingObserver {
   static const MethodChannel _systemUiChannel =
       MethodChannel('roxum/system_ui');
-  final _scaffoldMessengerKey = GlobalKey<ScaffoldMessengerState>();
-  bool _cloneBannerShown = false;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    GitClone.active.addListener(_syncCloneBanner);
     unawaited(_configureSystemUi());
     unawaited(GitClone.refreshNotificationsEnabled());
-    WidgetsBinding.instance.addPostFrameCallback((_) => _syncCloneBanner());
+    unawaited(GitClone.syncActive());
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    GitClone.active.removeListener(_syncCloneBanner);
     super.dispose();
   }
 
@@ -90,25 +85,7 @@ class _MainAppState extends State<MainApp> with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       unawaited(GitClone.refreshNotificationsEnabled());
-    }
-  }
-
-  void _syncCloneBanner() {
-    final messenger = _scaffoldMessengerKey.currentState;
-    if (messenger == null) return;
-    final active = GitClone.active.value != null;
-    if (active == _cloneBannerShown) return;
-    _cloneBannerShown = active;
-    if (active) {
-      messenger.showMaterialBanner(
-        const MaterialBanner(
-          leading: Icon(Icons.downloading_rounded),
-          content: ActiveCloneBannerContent(),
-          actions: [ActiveCloneBannerActions()],
-        ),
-      );
-    } else {
-      messenger.hideCurrentMaterialBanner();
+      unawaited(GitClone.syncActive());
     }
   }
 
@@ -174,7 +151,6 @@ class _MainAppState extends State<MainApp> with WidgetsBindingObserver {
             }
           };
           return MaterialApp(
-            scaffoldMessengerKey: _scaffoldMessengerKey,
             onGenerateTitle: (context) => AppLocalizations.of(context)!.appTitle,
             theme: ThemeData(
               progressIndicatorTheme: progressTheme,

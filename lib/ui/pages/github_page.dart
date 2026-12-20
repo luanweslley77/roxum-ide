@@ -179,13 +179,7 @@ class _GithubPageState extends State<GithubPage> {
     final navigator = Navigator.of(sheetContext, rootNavigator: true);
     final messenger = ScaffoldMessenger.of(context);
     final l10n = AppLocalizations.of(context)!;
-    final clone = GitClone(
-      projectDir,
-      repoUrl,
-      onProgress,
-      name: repoName,
-      source: cloneUrl,
-    );
+    final clone = GitClone(projectDir, repoUrl, onProgress, name: repoName);
 
     void showMessage(
       String message, {

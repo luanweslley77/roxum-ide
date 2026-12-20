@@ -47,22 +47,32 @@ class GitClone {
     String url,
     void Function(double) onProgress, {
     String? name,
-    String? source,
   })  : displayName = _displayName(name, url),
-        source = source ?? url {
+        _id = _newId() {
     result = _start(location, url, onProgress);
+  }
+
+  GitClone._adopted(
+    this._id, {
+    required this.displayName,
+    double? progress,
+  }) {
+    this.progress.value = progress;
+    _adopted = true;
+    active.value = this;
+    _adoptedSubscription = _listenProgress((_) {});
+    result = Completer<CloneResult?>().future;
   }
 
   /// Human-readable repository name used by progress surfaces.
   final String displayName;
 
-  /// Stable identifier for matching UI against this clone (the repository URL).
-  final String source;
-
   static const _channel = MethodChannel('roxum/git_clone');
   static final _progress = const EventChannel('roxum/git_clone/progress')
       .receiveBroadcastStream();
   static final _random = Random.secure();
+  static String _newId() =>
+      List.generate(4, (_) => _random.nextInt(1 << 32)).join('-');
   static final _blocked = ValueNotifier<List<String>>([]);
   static ValueListenable<List<String>> get visibility => _blocked;
 
@@ -132,6 +142,47 @@ class GitClone {
     }
   }
 
+  /// Reattaches to a clone that kept running natively after the Flutter
+  /// engine was recreated (for example after the app task was removed), and
+  /// forgets an adopted clone that already finished.
+  static Future<void> syncActive() async {
+    if (!Platform.isAndroid) return;
+    final current = active.value;
+    if (current != null) {
+      if (!current._adopted) return;
+      try {
+        final info = await _channel.invokeMapMethod<String, dynamic>('activeClone');
+        if (info == null) current._releaseAdopted();
+      } on MissingPluginException {
+        // No native clone channel.
+      } on PlatformException catch (e) {
+        debugPrint('Could not read the active clone: ${e.message}');
+      }
+      return;
+    }
+    try {
+      final info = await _channel.invokeMapMethod<String, dynamic>('activeClone');
+      if (info == null || active.value != null) return;
+      final id = info['id'] as String?;
+      if (id == null || id.isEmpty) return;
+      final name = info['name'] as String?;
+      final percent = (info['percent'] as num?)?.toDouble();
+      final adopted = GitClone._adopted(
+        id,
+        displayName: name == null || name.trim().isEmpty ? 'repository' : name,
+        progress: percent == null ? null : (percent / 100.0).clamp(0.0, 1.0),
+      );
+      // The listener above is registered before this query; if the clone
+      // already finished, the query sees it gone and we discard the adoption.
+      final stillActive = await _channel.invokeMapMethod<String, dynamic>('activeClone');
+      if (stillActive == null) adopted._releaseAdopted();
+    } on MissingPluginException {
+      // No native clone channel.
+    } on PlatformException catch (e) {
+      debugPrint('Could not read the active clone: ${e.message}');
+    }
+  }
+
   static Future<void> watchVisibility() async {
     if (!Platform.isAndroid) return;
     const EventChannel('roxum/git_clone/visibility').receiveBroadcastStream().listen(
@@ -184,8 +235,33 @@ class GitClone {
     }
   }
 
-  final _id = List.generate(4, (_) => _random.nextInt(1 << 32)).join('-');
+  final String _id;
+  bool _adopted = false;
+  StreamSubscription<dynamic>? _adoptedSubscription;
   late final Future<CloneResult?> result;
+
+  void _releaseAdopted() {
+    _adoptedSubscription?.cancel();
+    _adoptedSubscription = null;
+    if (identical(active.value, this)) active.value = null;
+  }
+
+  StreamSubscription<dynamic> _listenProgress(
+    void Function(double) onProgress,
+  ) {
+    return _progress.listen((event) {
+      if (event is Map && event['id'] == _id) {
+        final value = (event['progress'] as num).toDouble();
+        if (value < 0) {
+          if (_adopted) _releaseAdopted();
+          return;
+        }
+        final clamped = value.clamp(0.0, 1.0);
+        progress.value = clamped;
+        onProgress(clamped);
+      }
+    }, onError: (Object _) => debugPrint('Clone progress is unavailable'));
+  }
 
   static Future<void> discardAbandoned(String location) async {
     try {
@@ -218,13 +294,7 @@ class GitClone {
     }
     active.value = this;
     progress.value = null;
-    final subscription = _progress.listen((event) {
-      if (event is Map && event['id'] == _id) {
-        final value = (event['progress'] as num).toDouble().clamp(0.0, 1.0);
-        progress.value = value;
-        onProgress(value);
-      }
-    }, onError: (Object _) => debugPrint('Clone progress is unavailable'));
+    final subscription = _listenProgress(onProgress);
     try {
       final cloneCall = _channel.invokeMapMethod<String, dynamic>(
         'clone',

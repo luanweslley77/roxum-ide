@@ -1,5 +1,3 @@
-import 'dart:async';
-
 import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:roxum/l10n/app_localizations.dart';
@@ -154,95 +152,6 @@ class CloneNotificationNotice extends StatelessWidget {
                   ],
                 ),
               ),
-            );
-          },
-        );
-      },
-    );
-  }
-}
-
-/// Content of the app-wide banner shown while a clone is running, regardless
-/// of whether the notification permission is granted or the clone dialog is
-/// still open.
-class ActiveCloneBannerContent extends StatelessWidget {
-  const ActiveCloneBannerContent({super.key});
-
-  @override
-  Widget build(BuildContext context) {
-    final l10n = AppLocalizations.of(context)!;
-    return ValueListenableBuilder<GitClone?>(
-      valueListenable: GitClone.active,
-      builder: (context, clone, _) {
-        if (clone == null) return const SizedBox.shrink();
-        return ValueListenableBuilder<double?>(
-          valueListenable: clone.progress,
-          builder: (context, progress, _) {
-            final percent = ((progress ?? 0) * 100).round().clamp(0, 100).toInt();
-            return Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text(
-                  l10n.cloningRepositoryName(clone.displayName),
-                  style: const TextStyle(fontWeight: FontWeight.w600),
-                ),
-                const SizedBox(height: 8),
-                Row(
-                  children: [
-                    Expanded(
-                      child: ClipRRect(
-                        borderRadius: BorderRadius.circular(4),
-                        child: LinearProgressIndicator(
-                          value: progress,
-                          minHeight: 6,
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 10),
-                    Text(
-                      '$percent%',
-                      style: const TextStyle(fontWeight: FontWeight.w600),
-                    ),
-                  ],
-                ),
-              ],
-            );
-          },
-        );
-      },
-    );
-  }
-}
-
-/// Actions of the app-wide clone banner: a shortcut to enable notifications
-/// when they are off and a cancel button for the running clone.
-class ActiveCloneBannerActions extends StatelessWidget {
-  const ActiveCloneBannerActions({super.key});
-
-  @override
-  Widget build(BuildContext context) {
-    final l10n = AppLocalizations.of(context)!;
-    return ValueListenableBuilder<GitClone?>(
-      valueListenable: GitClone.active,
-      builder: (context, clone, _) {
-        if (clone == null) return const SizedBox.shrink();
-        return ValueListenableBuilder<bool?>(
-          valueListenable: GitClone.notificationsEnabled,
-          builder: (context, enabled, _) {
-            return Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                if (enabled == false)
-                  TextButton(
-                    onPressed: GitClone.openNotificationSettings,
-                    child: Text(l10n.turnOnNotifications),
-                  ),
-                TextButton(
-                  onPressed: () => unawaited(clone.cancel()),
-                  child: Text(l10n.cancel),
-                ),
-              ],
             );
           },
         );
