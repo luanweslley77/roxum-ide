@@ -2,19 +2,15 @@ package com.roxum
 
 import android.content.ContentResolver
 import android.content.Context
+import android.database.Cursor
 import android.net.Uri
 import android.provider.DocumentsContract
-import android.util.Log
 import java.io.Closeable
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
-import java.nio.file.FileVisitResult
 import java.nio.file.Files
-import java.nio.file.LinkOption
-import java.nio.file.Path
-import java.nio.file.SimpleFileVisitor
-import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.util.UUID
 
 internal sealed interface FolderImportResult {
@@ -24,15 +20,10 @@ internal sealed interface FolderImportResult {
 }
 
 /**
- * One folder import. Its state is read and changed only on the main thread,
- * except for cancellation flags and open streams, which the worker thread
- * coordinates through [state].
+ * Cancellation and stream-tracking state for one folder import. Service
+ * lifecycle state (timers, notification, callbacks) lives in [FolderImportService].
  */
-internal class FolderImportRequest(
-    val treeUri: Uri,
-    val onProgress: (String, Long, Long) -> Unit,
-    val onResult: (FolderImportResult) -> Unit,
-) {
+internal class FolderImportRequest(val treeUri: Uri) {
     private val state = Any()
     private val openStreams = mutableSetOf<Closeable>()
 
@@ -47,53 +38,25 @@ internal class FolderImportRequest(
     @Volatile
     var worker: Thread? = null
 
-    var started = false
-    var promoted = false
-    var cancelling = false
-    var startTimeout: Runnable? = null
-    var watchdog: Runnable? = null
-    var abortTimeout: Runnable? = null
-    var stopService: (() -> Unit)? = null
-    var reportProgress: ((Long, Long) -> Unit)? = null
-
     /** Marks the import cancelled and unblocks a read or write already in flight. */
     fun cancel() {
         val snapshot = synchronized(state) {
             cancelled = true
-            val streams = openStreams.toList()
-            openStreams.clear()
-            streams
+            openStreams.toList().also { openStreams.clear() }
         }
-        for (stream in snapshot) {
-            try {
-                stream.close()
-            } catch (_: Exception) {
-            }
-        }
+        snapshot.forEach(::closeQuietly)
         worker?.interrupt()
     }
 
-    /** Registers an open stream so cancel can close it; refuses one opened too late. */
-    fun track(stream: Closeable) {
-        val refused = synchronized(state) {
-            if (cancelled) {
-                true
-            } else {
-                openStreams += stream
-                false
-            }
+    /** Runs [block] with [stream] registered so [cancel] can close it immediately. */
+    inline fun <T : Closeable, R> useTracked(stream: T, block: (T) -> R): R {
+        track(stream)
+        try {
+            return block(stream)
+        } finally {
+            untrack(stream)
+            closeQuietly(stream)
         }
-        if (refused) {
-            try {
-                stream.close()
-            } catch (_: Exception) {
-            }
-            throw FolderImportCancelled()
-        }
-    }
-
-    fun untrack(stream: Closeable) {
-        synchronized(state) { openStreams.remove(stream) }
     }
 
     /** Publishes the completed import unless a cancellation won the race. */
@@ -104,11 +67,29 @@ internal class FolderImportRequest(
         }
     }
 
-    fun emitProgress(copied: Long, items: Long) {
-        if (cancelled) return
+    private fun track(stream: Closeable) {
+        val refused = synchronized(state) {
+            if (cancelled) {
+                true
+            } else {
+                openStreams += stream
+                false
+            }
+        }
+        if (refused) {
+            closeQuietly(stream)
+            throw FolderImportCancelled()
+        }
+    }
+
+    private fun untrack(stream: Closeable) {
+        synchronized(state) { openStreams.remove(stream) }
+    }
+
+    private fun closeQuietly(stream: Closeable) {
         try {
-            reportProgress?.invoke(copied, items)
-        } catch (_: Throwable) {
+            stream.close()
+        } catch (_: Exception) {
         }
     }
 }
@@ -127,7 +108,7 @@ internal object FolderImporter {
         DocumentsContract.Document.COLUMN_MIME_TYPE,
     )
 
-    private class SafEntry(
+    private class RootEntry(
         val id: String,
         val name: String?,
         val isDirectory: Boolean,
@@ -135,18 +116,24 @@ internal object FolderImporter {
 
     /**
      * Copies the SAF tree into a sibling staging directory and publishes it
-     * with a rename only after every file and its metadata are complete. A
+     * with one rename only after every file and its metadata are complete. A
      * failed or cancelled import removes its staging tree instead of leaving a
      * half-copied project under Projects.
      *
-     * The copy is a single streaming pass: there is no upfront recursive size
-     * scan, which can take hours on remote providers. Progress therefore
-     * reports copied bytes and processed items instead of a percentage.
+     * The copy is a single streaming pass without an upfront recursive size
+     * scan (which can stall on remote providers), so progress reports copied
+     * bytes and processed items instead of a percentage.
      */
-    fun run(context: Context, request: FolderImportRequest): FolderImportResult {
+    fun run(
+        context: Context,
+        request: FolderImportRequest,
+        onProgress: (Long, Long) -> Unit,
+    ): FolderImportResult {
         val resolver = context.contentResolver
         val projectsRoot = File("/storage/emulated/0/Android/media/${context.packageName}/Projects")
-        try {
+        var lease: Int? = null
+        var staging: File? = null
+        return try {
             val rootEntry = queryRootEntry(resolver, request.treeUri)
             if (!rootEntry.isDirectory) {
                 return FolderImportResult.Failed("The selected item is not a folder")
@@ -158,12 +145,12 @@ internal object FolderImporter {
                 return FolderImportResult.Failed("Could not create the projects folder")
             }
             val target = File(projectsRoot, folderName)
-            if (target.exists()) {
+            if (Files.exists(target.toPath(), NOFOLLOW_LINKS)) {
                 return FolderImportResult.Failed("A folder named $folderName already exists")
             }
             // Hold a path lease while this tree occupies the destination name;
             // PathAccess refuses overlapping reservations and leases.
-            val lease = PathAccess.acquire(
+            lease = PathAccess.acquire(
                 context,
                 listOfNotNull(target.absolutePath, SafPaths.resolveLocalPath(request.treeUri)),
             ) ?: return FolderImportResult.Failed("This path is currently unavailable")
@@ -171,71 +158,55 @@ internal object FolderImporter {
             // Imports are serialized in this process; any staging tree here was
             // left by an import whose process died mid-flight.
             cleanupStaleStaging(projectsRoot)
-            val staging = File(projectsRoot, FolderImportNames.STAGING_PREFIX + UUID.randomUUID())
-            return try {
-                if (!staging.mkdirs()) {
-                    throw IOException("Could not create a temporary folder")
-                }
-                val progress = ImportProgress(request)
-                progress.begin()
-                copyDirectory(resolver, request.treeUri, rootEntry, staging, request, progress)
-                if (request.cancelled) throw FolderImportCancelled()
-                progress.finish()
-                writeSourceMetadata(
-                    File(staging, SOURCE_METADATA),
-                    request.treeUri.toString(),
-                    folderName,
-                    "directory",
-                    target.absolutePath,
-                )
-                request.publishIfNotCancelled {
-                    if (target.exists()) {
-                        throw IOException("A folder named $folderName already exists")
-                    }
-                    if (!staging.renameTo(target)) {
-                        throw IOException("Could not move the imported folder into place")
-                    }
-                }
-                FolderImportResult.Imported(target.absolutePath)
-            } catch (_: FolderImportCancelled) {
-                FolderImportResult.Cancelled
-            } catch (e: Exception) {
-                if (request.cancelled) FolderImportResult.Cancelled else FolderImportResult.Failed(
-                    e.message ?: "Could not import folder",
-                )
-            } finally {
-                deleteTree(staging)
-                PathAccess.release(lease)
+            val tempDir = File(projectsRoot, FolderImportNames.STAGING_PREFIX + UUID.randomUUID())
+            staging = tempDir
+            if (!tempDir.mkdirs()) {
+                throw IOException("Could not create a temporary folder")
             }
+            val progress = ImportProgress(onProgress)
+            progress.begin()
+            copyDirectory(resolver, request.treeUri, rootEntry.id, rootEntry.name, tempDir, request, progress)
+            if (request.cancelled) throw FolderImportCancelled()
+            progress.finish()
+            writeSourceMetadata(
+                File(tempDir, SOURCE_METADATA),
+                request.treeUri.toString(),
+                folderName,
+                "directory",
+                target.absolutePath,
+            )
+            request.publishIfNotCancelled {
+                if (Files.exists(target.toPath(), NOFOLLOW_LINKS)) {
+                    throw IOException("A folder named $folderName already exists")
+                }
+                if (!tempDir.renameTo(target)) {
+                    throw IOException("Could not move the imported folder into place")
+                }
+            }
+            FolderImportResult.Imported(target.absolutePath)
         } catch (_: FolderImportCancelled) {
-            return FolderImportResult.Cancelled
+            FolderImportResult.Cancelled
         } catch (e: Exception) {
-            return if (request.cancelled) {
+            if (request.cancelled) {
                 FolderImportResult.Cancelled
             } else {
                 FolderImportResult.Failed(e.message ?: "Could not import folder")
             }
+        } finally {
+            staging?.let { FileTreeCleaner.delete(it.toPath(), TAG) }
+            lease?.let(PathAccess::release)
         }
     }
 
-    private fun queryRootEntry(resolver: ContentResolver, treeUri: Uri): SafEntry {
+    private fun queryRootEntry(resolver: ContentResolver, treeUri: Uri): RootEntry {
         val rootId = try {
             DocumentsContract.getTreeDocumentId(treeUri)
         } catch (_: Exception) {
             throw IOException("Invalid SAF tree URI")
         }
         val documentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, rootId)
-        val cursor = resolver.query(
-            documentUri,
-            arrayOf(
-                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
-                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
-                DocumentsContract.Document.COLUMN_MIME_TYPE,
-            ),
-            null,
-            null,
-            null,
-        ) ?: throw IOException("Could not read the selected folder")
+        val cursor = resolver.query(documentUri, CHILD_COLUMNS, null, null, null)
+            ?: throw IOException("Could not read the selected folder")
         cursor.use {
             if (!it.moveToFirst()) {
                 throw IOException("Could not read the selected folder")
@@ -243,13 +214,10 @@ internal object FolderImporter {
             val idIndex = it.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
             val nameIndex = it.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
             val mimeIndex = it.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
-            val id = if (idIndex >= 0 && !it.isNull(idIndex)) it.getString(idIndex) ?: rootId else rootId
-            val name = if (nameIndex >= 0 && !it.isNull(nameIndex)) it.getString(nameIndex) else null
-            val mime = if (mimeIndex >= 0 && !it.isNull(mimeIndex)) it.getString(mimeIndex) else null
-            return SafEntry(
-                id = id,
-                name = name,
-                isDirectory = mime == DocumentsContract.Document.MIME_TYPE_DIR,
+            return RootEntry(
+                id = it.optionalString(idIndex) ?: rootId,
+                name = it.optionalString(nameIndex),
+                isDirectory = it.optionalString(mimeIndex) == DocumentsContract.Document.MIME_TYPE_DIR,
             )
         }
     }
@@ -257,7 +225,8 @@ internal object FolderImporter {
     private fun copyDirectory(
         resolver: ContentResolver,
         treeUri: Uri,
-        entry: SafEntry,
+        documentId: String,
+        displayName: String?,
         destDir: File,
         request: FolderImportRequest,
         progress: ImportProgress,
@@ -266,9 +235,9 @@ internal object FolderImporter {
         if (!destDir.exists() && !destDir.mkdirs()) {
             throw IOException("Could not create folder ${destDir.name}")
         }
-        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, entry.id)
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, documentId)
         val cursor = resolver.query(childrenUri, CHILD_COLUMNS, null, null, null)
-            ?: throw IOException("Could not read folder ${entry.name.orEmpty()}")
+            ?: throw IOException("Could not read folder ${displayName.orEmpty()}")
         cursor.use {
             val idIndex = it.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
             val nameIndex = it.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
@@ -278,37 +247,19 @@ internal object FolderImporter {
             }
             while (it.moveToNext()) {
                 if (request.cancelled) throw FolderImportCancelled()
-                val rawId = if (!it.isNull(idIndex)) it.getString(idIndex) else null
-                val id = rawId
+                val id = it.optionalString(idIndex)
                     ?: throw IOException("Storage provider returned an invalid file")
-                val rawName = if (nameIndex >= 0 && !it.isNull(nameIndex)) {
-                    it.getString(nameIndex)
-                } else {
-                    null
-                }
-                val name = FolderImportNames.entryName(rawName)
+                val name = FolderImportNames.entryName(it.optionalString(nameIndex))
                     ?: throw IOException("The source folder contains an invalid file name")
-                val mime = if (mimeIndex >= 0 && !it.isNull(mimeIndex)) {
-                    it.getString(mimeIndex)
-                } else {
-                    null
-                }
-                val isDirectory = mime == DocumentsContract.Document.MIME_TYPE_DIR
+                val isDirectory =
+                    it.optionalString(mimeIndex) == DocumentsContract.Document.MIME_TYPE_DIR
                 val childDest = File(destDir, name)
                 if (isDirectory) {
-                    copyDirectory(
-                        resolver,
-                        treeUri,
-                        SafEntry(id, name, isDirectory = true),
-                        childDest,
-                        request,
-                        progress,
-                    )
-                    progress.itemDone()
+                    copyDirectory(resolver, treeUri, id, name, childDest, request, progress)
                 } else {
                     copyFile(resolver, treeUri, id, name, childDest, request, progress)
-                    progress.itemDone()
                 }
+                progress.itemDone()
             }
         }
     }
@@ -331,46 +282,32 @@ internal object FolderImporter {
         val documentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, id)
         val input = resolver.openInputStream(documentUri)
             ?: throw IOException("Could not open $name for reading")
-        request.track(input)
-        try {
-            val output = FileOutputStream(dest)
-            request.track(output)
-            try {
+        request.useTracked(input) { src ->
+            request.useTracked(FileOutputStream(dest)) { dst ->
                 val buffer = ByteArray(BUFFER_SIZE)
                 while (true) {
                     if (request.cancelled) throw FolderImportCancelled()
-                    val read = input.read(buffer)
+                    val read = src.read(buffer)
                     if (read < 0) break
                     if (request.cancelled) throw FolderImportCancelled()
-                    output.write(buffer, 0, read)
+                    dst.write(buffer, 0, read)
                     progress.addBytes(read)
                 }
-                if (request.cancelled) throw FolderImportCancelled()
-                output.flush()
-            } finally {
-                request.untrack(output)
-                try {
-                    output.close()
-                } catch (_: IOException) {
-                }
-            }
-        } finally {
-            request.untrack(input)
-            try {
-                input.close()
-            } catch (_: IOException) {
             }
         }
     }
 
-    private class ImportProgress(private val request: FolderImportRequest) {
+    private fun Cursor.optionalString(index: Int): String? =
+        if (index >= 0 && !isNull(index)) getString(index) else null
+
+    private class ImportProgress(private val onProgress: (Long, Long) -> Unit) {
         private var bytes = 0L
         private var items = 0L
         private var lastAt = 0L
 
         fun begin() {
-            lastAt = System.nanoTime() / 1_000_000L
-            request.emitProgress(0L, 0L)
+            lastAt = nowMs()
+            onProgress(0L, 0L)
         }
 
         fun addBytes(count: Int) {
@@ -384,58 +321,28 @@ internal object FolderImporter {
         }
 
         fun finish() {
-            request.emitProgress(bytes, items)
+            onProgress(bytes, items)
         }
 
         private fun maybeEmit() {
-            val now = System.nanoTime() / 1_000_000L
+            val now = nowMs()
             if (now - lastAt < PROGRESS_INTERVAL_MS) return
             lastAt = now
-            request.emitProgress(bytes, items)
+            onProgress(bytes, items)
         }
+
+        private fun nowMs(): Long = System.nanoTime() / 1_000_000L
     }
 
     private fun cleanupStaleStaging(projectsRoot: File) {
         val entries = projectsRoot.listFiles() ?: return
         for (entry in entries) {
-            if (entry.isDirectory && entry.name.startsWith(FolderImportNames.STAGING_PREFIX)) {
-                deleteTree(entry)
+            val path = entry.toPath()
+            if (entry.name.startsWith(FolderImportNames.STAGING_PREFIX) &&
+                Files.isDirectory(path, NOFOLLOW_LINKS)
+            ) {
+                FileTreeCleaner.delete(path, TAG)
             }
-        }
-    }
-
-    private fun deleteTree(root: File) {
-        try {
-            val path = root.toPath()
-            if (!Files.exists(path, LinkOption.NOFOLLOW_LINKS)) return
-            Files.walkFileTree(
-                path,
-                object : SimpleFileVisitor<Path>() {
-                    override fun visitFile(
-                        file: Path,
-                        attrs: BasicFileAttributes,
-                    ): FileVisitResult {
-                        Files.deleteIfExists(file)
-                        return FileVisitResult.CONTINUE
-                    }
-
-                    override fun postVisitDirectory(dir: Path, exc: IOException?): FileVisitResult {
-                        if (exc != null) throw exc
-                        Files.deleteIfExists(dir)
-                        return FileVisitResult.CONTINUE
-                    }
-
-                    override fun visitFileFailed(file: Path, exc: IOException): FileVisitResult {
-                        try {
-                            Files.deleteIfExists(file)
-                        } catch (_: IOException) {
-                        }
-                        return FileVisitResult.CONTINUE
-                    }
-                },
-            )
-        } catch (e: Exception) {
-            Log.w(TAG, "Could not remove folder import staging", e)
         }
     }
 }

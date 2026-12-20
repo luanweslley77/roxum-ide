@@ -1598,10 +1598,16 @@ Future<Directory?> pickDir() async {
     final projectPath = await saf.invokeMethod<String>('importSafDir', {
       'uri': treeUri,
     });
+    FolderImport.clear();
     if (projectPath == null) return null;
     return Directory(projectPath);
-  } finally {
+  } on PlatformException catch (error) {
+    // Do not wipe the live progress tile when a second tap hits IMPORT_BUSY.
+    if (error.code != 'IMPORT_BUSY') FolderImport.clear();
+    rethrow;
+  } catch (_) {
     FolderImport.clear();
+    rethrow;
   }
 }
 

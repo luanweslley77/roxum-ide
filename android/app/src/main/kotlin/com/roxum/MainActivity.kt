@@ -553,18 +553,11 @@ class MainActivity : FlutterActivity() {
                         return@setMethodCallHandler
                     }
                     requestNotificationPermissionForFolderImport()
-                    val startError = FolderImportService.start(
+                    val start = FolderImportService.start(
                         context = this,
                         treeUri = Uri.parse(uriStr),
                         onProgress = { name, copied, items ->
-                            sendFolderImportEvent(
-                                mapOf(
-                                    "state" to "running",
-                                    "name" to name,
-                                    "copied" to copied,
-                                    "items" to items,
-                                ),
-                            )
+                            sendFolderImportEvent(FolderImportService.progressEvent(name, copied, items))
                         },
                         onResult = { outcome ->
                             sendFolderImportEvent(mapOf("state" to "done"))
@@ -575,7 +568,7 @@ class MainActivity : FlutterActivity() {
                                     when (outcome) {
                                         is FolderImportResult.Imported -> result.success(outcome.path)
                                         is FolderImportResult.Failed ->
-                                            result.error("IMPORT_FAILED", outcome.message, null)
+                                            result.error(FolderImportService.ERROR_FAILED, outcome.message, null)
                                         FolderImportResult.Cancelled ->
                                             result.error("IMPORT_CANCELLED", "Folder import cancelled", null)
                                     }
@@ -585,17 +578,11 @@ class MainActivity : FlutterActivity() {
                             }
                         },
                     )
-                    if (startError != null) {
-                        result.error("IMPORT_FAILED", startError, null)
-                    } else {
-                        sendFolderImportEvent(
-                            mapOf(
-                                "state" to "running",
-                                "name" to "",
-                                "copied" to 0L,
-                                "items" to 0L,
-                            ),
-                        )
+                    when (start) {
+                        is FolderImportService.StartResult.Rejected ->
+                            result.error(start.code, start.message, null)
+                        FolderImportService.StartResult.Started ->
+                            sendFolderImportEvent(FolderImportService.progressEvent("", 0L, 0L))
                     }
                 }
 
@@ -767,15 +754,18 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun requestNotificationPermissionForFolderImport() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) ==
                 PackageManager.PERMISSION_GRANTED
         ) {
-            requestPermissions(
-                arrayOf(Manifest.permission.POST_NOTIFICATIONS),
-                FOLDER_IMPORT_NOTIFICATION_PERMISSION_REQUEST,
-            )
+            return
         }
+        val prefs = getSharedPreferences("folder_import_permissions", Context.MODE_PRIVATE)
+        if (prefs.getBoolean("notification_prompted", false)) return
+        requestPermissions(
+            arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+            FOLDER_IMPORT_NOTIFICATION_PERMISSION_REQUEST,
+        )
     }
 
     private fun promptNotificationPermissionIfNew(result: MethodChannel.Result) {
@@ -831,6 +821,11 @@ class MainActivity : FlutterActivity() {
             val enabled = cloneNotificationsEnabled()
             result?.success(enabled)
             if (enabled) GitCloneService.refreshNotification(applicationContext)
+        } else if (requestCode == FOLDER_IMPORT_NOTIFICATION_PERMISSION_REQUEST) {
+            getSharedPreferences("folder_import_permissions", Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean("notification_prompted", true)
+                .apply()
         }
     }
 

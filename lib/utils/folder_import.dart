@@ -25,6 +25,7 @@ class FolderImportProgress {
 }
 
 String formatShortBytes(int bytes) {
+  if (bytes <= 0) return '0 B';
   const units = ['B', 'KB', 'MB', 'GB', 'TB'];
   var value = bytes.toDouble();
   var unit = 0;

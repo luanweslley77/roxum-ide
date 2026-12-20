@@ -3,11 +3,9 @@ package com.roxum
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
-import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
-import android.content.pm.ServiceInfo
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
@@ -23,10 +21,15 @@ import android.util.Log
  * activity or removing its task cancels the import and removes the unpublished
  * staging tree.
  *
- * State is confined to the main thread; the copy worker only touches its
- * [FolderImportRequest] cancellation state and posts progress/results back here.
+ * All lifecycle state is confined to the main thread; the copy worker only
+ * touches [FolderImportRequest] cancellation state and posts updates back here.
  */
 class FolderImportService : Service() {
+
+    internal sealed interface StartResult {
+        data object Started : StartResult
+        data class Rejected(val code: String, val message: String) : StartResult
+    }
 
     companion object {
         private const val TAG = "FolderImportService"
@@ -35,113 +38,129 @@ class FolderImportService : Service() {
         private const val NOTIFICATION_ID = 1749
         private const val EXTRA_URI = "treeUri"
         private const val ACTION_CANCEL = "com.roxum.action.CANCEL_FOLDER_IMPORT"
+        internal const val ERROR_BUSY = "IMPORT_BUSY"
+        internal const val ERROR_FAILED = "IMPORT_FAILED"
         private const val WAKE_LOCK_TIMEOUT_MS = 7 * 60 * 60 * 1000L
         private const val START_TIMEOUT_MS = 10_000L
         private const val MAX_IMPORT_MS = 6 * 60 * 60 * 1000L
         private const val ABORT_TIMEOUT_MS = 10_000L
 
         private val main = Handler(Looper.getMainLooper())
-        private var active: FolderImportRequest? = null
-        private var activeProgress: Pair<Long, Long>? = null
+        private var active: ActiveImport? = null
 
-        /** Current import state for a Flutter listener that attaches mid-run. */
-        internal fun activeSnapshot(): Map<String, Any?>? {
-            val request = active ?: return null
-            val (copied, items) = activeProgress ?: (0L to 0L)
-            return mapOf(
+        private class ActiveImport(
+            val request: FolderImportRequest,
+            val onProgress: (String, Long, Long) -> Unit,
+            val onResult: (FolderImportResult) -> Unit,
+        ) {
+            var copied = 0L
+            var items = 0L
+            var started = false
+            var promoted = false
+            var cancelling = false
+            var startTimeout: Runnable? = null
+            var watchdog: Runnable? = null
+            var abortTimeout: Runnable? = null
+            var stopService: (() -> Unit)? = null
+
+            fun clearTimers() {
+                startTimeout?.let(main::removeCallbacks)
+                watchdog?.let(main::removeCallbacks)
+                abortTimeout?.let(main::removeCallbacks)
+                startTimeout = null
+                watchdog = null
+                abortTimeout = null
+            }
+        }
+
+        internal fun progressEvent(name: String, copied: Long, items: Long): Map<String, Any?> =
+            mapOf(
                 "state" to "running",
-                "name" to request.displayName,
+                "name" to name,
                 "copied" to copied,
                 "items" to items,
             )
+
+        /** Current import state for a Flutter listener that attaches mid-run. */
+        internal fun activeSnapshot(): Map<String, Any?>? {
+            val current = active ?: return null
+            return progressEvent(current.request.displayName, current.copied, current.items)
         }
 
-        /**
-         * Starts one import and answers the outcome through [onResult].
-         * Returns null on success, or a user-visible reason when another
-         * import is already active or the platform refuses to start the
-         * foreground service.
-         */
         internal fun start(
             context: Context,
             treeUri: Uri,
             onProgress: (String, Long, Long) -> Unit,
             onResult: (FolderImportResult) -> Unit,
-        ): String? {
-            if (active != null) return "Another folder import is already running"
-            val request = FolderImportRequest(
-                treeUri = treeUri,
-                onProgress = onProgress,
-                onResult = onResult,
-            )
-            active = request
-            activeProgress = null
+        ): StartResult {
+            if (active != null) {
+                return StartResult.Rejected(ERROR_BUSY, "Another folder import is already running")
+            }
+            val current = ActiveImport(FolderImportRequest(treeUri), onProgress, onResult)
+            active = current
             val timeout = Runnable {
-                if (active === request && !request.promoted) {
-                    finish(request, FolderImportResult.Failed("The background service could not start"))
+                if (active === current && !current.promoted) {
+                    finish(current, FolderImportResult.Failed("The background service could not start"))
                 }
             }
-            request.startTimeout = timeout
+            current.startTimeout = timeout
             main.postDelayed(timeout, START_TIMEOUT_MS)
-            try {
+            return try {
                 context.startForegroundService(
                     Intent(context, FolderImportService::class.java)
                         .putExtra(EXTRA_URI, treeUri.toString()),
                 )
+                StartResult.Started
             } catch (e: RuntimeException) {
                 Log.w(TAG, "Could not start folder import service", e)
+                current.clearTimers()
                 active = null
-                activeProgress = null
-                main.removeCallbacks(timeout)
-                request.startTimeout = null
-                return "Could not start the background folder import"
+                StartResult.Rejected(ERROR_FAILED, "Could not start the background folder import")
             }
-            return null
         }
 
         /**
-         * Cancels the live import when the app is closed. While the worker
-         * removes its staging tree the service stays in the foreground, so
-         * the process is not frozen mid-cleanup; a backstop stops it if the
-         * provider refuses to let the worker return.
+         * Cancels the live import when the app closes. While the worker removes
+         * its staging tree the service stays in the foreground so the process
+         * is not frozen mid-cleanup; a timeout backstop stops it if a provider
+         * refuses to unblock.
          */
         internal fun abort() {
-            val request = active ?: return
-            request.cancel()
-            if (!request.started) {
-                finish(request, FolderImportResult.Cancelled)
+            val current = active ?: return
+            current.request.cancel()
+            if (!current.started) {
+                finish(current, FolderImportResult.Cancelled)
                 return
             }
-            if (request.cancelling) return
-            request.cancelling = true
+            if (current.cancelling) return
+            current.cancelling = true
             val force = Runnable {
-                if (active === request) finish(request, FolderImportResult.Cancelled)
+                if (active === current) finish(current, FolderImportResult.Cancelled)
             }
-            request.abortTimeout = force
+            current.abortTimeout = force
             main.postDelayed(force, ABORT_TIMEOUT_MS)
         }
 
-        private fun finish(request: FolderImportRequest, result: FolderImportResult) {
-            if (active !== request) return
+        private fun finish(
+            current: ActiveImport,
+            result: FolderImportResult,
+            invokeStop: Boolean = true,
+        ) {
+            if (active !== current) return
             active = null
-            activeProgress = null
-            request.startTimeout?.let(main::removeCallbacks)
-            request.watchdog?.let(main::removeCallbacks)
-            request.abortTimeout?.let(main::removeCallbacks)
-            request.startTimeout = null
-            request.watchdog = null
-            request.abortTimeout = null
-            request.stopService?.invoke()
-            request.stopService = null
+            current.clearTimers()
+            val stop = current.stopService
+            current.stopService = null
+            if (invokeStop) stop?.invoke()
             try {
-                request.onResult(result)
+                current.onResult(result)
             } catch (e: Throwable) {
                 Log.w(TAG, "Could not deliver folder import result", e)
             }
         }
     }
 
-    private var session: FolderImportRequest? = null
+    private var session: ActiveImport? = null
     private var wakeLock: PowerManager.WakeLock? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -153,68 +172,79 @@ class FolderImportService : Service() {
             return START_NOT_STICKY
         }
         createNotificationChannel()
-        val request = active
-        if (request == null) {
-            // startForegroundService requires promotion even for an
-            // abandoned start, then the service can stop immediately.
-            promoteToForeground(buildNotification("", 0L, 0L))
+        val current = active
+        if (current == null) {
+            // startForegroundService requires promotion even for an abandoned
+            // start, then the service can stop immediately.
+            ForegroundServiceSupport.promoteToForeground(
+                this,
+                NOTIFICATION_ID,
+                buildNotification("", 0L, 0L),
+                TAG,
+            )
             stopSelfResult(startId)
             return START_NOT_STICKY
         }
-        session = request
-        if (!promoteToForeground(buildNotification(request.displayName, 0L, 0L))) {
-            finish(request, FolderImportResult.Failed("The background service could not reach the foreground"))
+        session = current
+        if (!ForegroundServiceSupport.promoteToForeground(
+                this,
+                NOTIFICATION_ID,
+                buildNotification(current.request.displayName, 0L, 0L),
+                TAG,
+            )
+        ) {
+            finish(current, FolderImportResult.Failed("The background service could not reach the foreground"))
             stopSelfResult(startId)
             return START_NOT_STICKY
         }
-        request.promoted = true
-        if (request.started) return START_NOT_STICKY
-        request.started = true
-        acquireWakeLock()
-        request.stopService = {
-            wakeLock?.takeIf { it.isHeld }?.release()
-            wakeLock = null
+        current.promoted = true
+        current.startTimeout?.let(main::removeCallbacks)
+        current.startTimeout = null
+        if (current.started) return START_NOT_STICKY
+        current.started = true
+        if (wakeLock?.isHeld != true) {
+            wakeLock = ForegroundServiceSupport.acquireWakeLock(
+                this,
+                "Roxum::FolderImport",
+                WAKE_LOCK_TIMEOUT_MS,
+            )
+        }
+        current.stopService = {
+            releaseResources()
             stopForeground(Service.STOP_FOREGROUND_REMOVE)
-            try {
-                (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
-                    .cancel(NOTIFICATION_ID)
-            } catch (e: RuntimeException) {
-                Log.w(TAG, "Could not cancel folder import notification", e)
-            }
             stopSelf()
         }
 
         val watchdog = Runnable {
-            if (active === request) {
-                request.cancel()
-                finish(request, FolderImportResult.Failed("Folder import did not finish in time"))
+            if (active === current) {
+                current.request.cancel()
+                finish(current, FolderImportResult.Failed("Folder import did not finish in time"))
             }
         }
-        request.watchdog = watchdog
+        current.watchdog = watchdog
         main.postDelayed(watchdog, MAX_IMPORT_MS)
 
-        request.reportProgress = { copied, items ->
-            main.post {
-                if (active === request && !request.cancelled) {
-                    onProgress(request, copied, items)
-                }
-            }
-        }
         val worker = Thread({
             val result = try {
-                FolderImporter.run(applicationContext, request)
+                FolderImporter.run(applicationContext, current.request) { copied, items ->
+                    main.post {
+                        if (active === current && !current.request.cancelled) {
+                            onProgress(current, copied, items)
+                        }
+                    }
+                }
             } catch (e: Exception) {
-                if (request.cancelled) {
+                if (current.request.cancelled) {
                     FolderImportResult.Cancelled
                 } else {
                     FolderImportResult.Failed(e.message ?: "Could not import folder")
                 }
             }
             main.post {
-                if (active === request) finish(request, result)
+                if (active === current) finish(current, result)
             }
         }, "roxum-folder-import")
-        request.worker = worker
+        current.request.worker = worker
         worker.start()
         return START_NOT_STICKY
     }
@@ -234,81 +264,40 @@ class FolderImportService : Service() {
 
     override fun onDestroy() {
         val owned = session
-        if (owned != null && owned === active) {
-            active = null
-            activeProgress = null
-            owned.cancel()
-            owned.startTimeout?.let(main::removeCallbacks)
-            owned.watchdog?.let(main::removeCallbacks)
-            owned.abortTimeout?.let(main::removeCallbacks)
-            owned.startTimeout = null
-            owned.watchdog = null
-            owned.abortTimeout = null
-            try {
-                owned.onResult(FolderImportResult.Cancelled)
-            } catch (e: Throwable) {
-                Log.w(TAG, "Could not deliver folder import cancellation", e)
-            }
-        }
         session = null
-        wakeLock?.takeIf { it.isHeld }?.release()
-        wakeLock = null
-        try {
-            (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
-                .cancel(NOTIFICATION_ID)
-        } catch (e: RuntimeException) {
-            Log.w(TAG, "Could not cancel folder import notification", e)
+        if (owned != null && owned === active) {
+            owned.request.cancel()
+            finish(owned, FolderImportResult.Cancelled, invokeStop = false)
         }
+        releaseResources()
         super.onDestroy()
     }
 
-    private fun onProgress(request: FolderImportRequest, copied: Long, items: Long) {
+    private fun releaseResources() {
+        ForegroundServiceSupport.releaseWakeLock(wakeLock)
+        wakeLock = null
+        ForegroundServiceSupport.cancelNotification(this, NOTIFICATION_ID, TAG)
+    }
+
+    private fun onProgress(current: ActiveImport, copied: Long, items: Long) {
         wakeLock?.acquire(WAKE_LOCK_TIMEOUT_MS)
-        activeProgress = copied to items
+        current.copied = copied
+        current.items = items
+        val name = current.request.displayName
         try {
-            request.onProgress(request.displayName, copied, items)
+            current.onProgress(name, copied, items)
         } catch (e: Throwable) {
             Log.w(TAG, "Folder import progress callback failed", e)
         }
         try {
             val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            manager.notify(
-                NOTIFICATION_ID,
-                buildNotification(request.displayName, copied, items),
-            )
+            manager.notify(NOTIFICATION_ID, buildNotification(name, copied, items))
         } catch (e: RuntimeException) {
             Log.w(TAG, "Could not update folder import notification", e)
         }
     }
 
-    private fun promoteToForeground(notification: Notification): Boolean = try {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
-        }
-        true
-    } catch (e: RuntimeException) {
-        Log.e(TAG, "Could not start folder import foreground service", e)
-        false
-    }
-
-    private fun cancelImportIntent(): PendingIntent = PendingIntent.getService(
-        this,
-        2,
-        Intent(this, FolderImportService::class.java).setAction(ACTION_CANCEL),
-        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-    )
-
-    private fun buildNotification(
-        name: String,
-        copied: Long,
-        items: Long,
-    ): Notification {
+    private fun buildNotification(name: String, copied: Long, items: Long): Notification {
         val displayName = name.ifBlank { getString(R.string.folder_import_notification_preparing) }
         val content = if (copied > 0L || items > 0L) {
             getString(
@@ -324,11 +313,16 @@ class FolderImportService : Service() {
             .setSmallIcon(R.drawable.ic_background_progress_notification)
             .setContentTitle(getString(R.string.folder_import_notification_title))
             .setContentText(content)
-            .setContentIntent(openAppIntent())
+            .setContentIntent(ForegroundServiceSupport.openMainActivityIntent(this))
             .addAction(
                 R.drawable.ic_background_cancel,
                 getString(R.string.folder_import_notification_cancel),
-                cancelImportIntent(),
+                ForegroundServiceSupport.serviceActionIntent(
+                    this,
+                    FolderImportService::class.java,
+                    requestCode = 2,
+                    action = ACTION_CANCEL,
+                ),
             )
             .setOngoing(true)
             .setOnlyAlertOnce(true)
@@ -343,21 +337,10 @@ class FolderImportService : Service() {
         return builder.build()
     }
 
-    private fun openAppIntent(): PendingIntent = PendingIntent.getActivity(
-        this,
-        0,
-        Intent(this, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-        },
-        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-    )
-
     private fun createNotificationChannel() {
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        // The first version of this channel was IMPORTANCE_LOW, which Android
-        // grouped under silent notifications; keep progress visible in the
-        // normal shade instead. A new id is required because an existing
-        // channel keeps its importance until the user changes it.
+        // Earlier builds used IMPORTANCE_LOW, which Android grouped under silent
+        // notifications; remove that channel once so it does not linger in settings.
         if (manager.getNotificationChannel(LEGACY_CHANNEL_ID) != null) {
             manager.deleteNotificationChannel(LEGACY_CHANNEL_ID)
         }
@@ -374,17 +357,5 @@ class FolderImportService : Service() {
                 enableVibration(false)
             },
         )
-    }
-
-    private fun acquireWakeLock() {
-        if (wakeLock?.isHeld == true) return
-        val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
-        wakeLock = powerManager.newWakeLock(
-            PowerManager.PARTIAL_WAKE_LOCK,
-            "Roxum::FolderImport",
-        ).apply {
-            setReferenceCounted(false)
-            acquire(WAKE_LOCK_TIMEOUT_MS)
-        }
     }
 }
