@@ -57,6 +57,7 @@ class MainActivity : FlutterActivity() {
     private val GIT_CLONE_CHANNEL = "roxum/git_clone"
     private val PATH_ACCESS_CHANNEL = "roxum/path_access"
     private val FOLDER_IMPORT_EVENTS_CHANNEL = "roxum/folder_import/events"
+    private val FOLDER_IMPORT_NOTIFICATION_PERMISSION_REQUEST = 9003
     private val PICK_DOCUMENT_REQUEST = 9001
     private val CLONE_NOTIFICATION_PERMISSION_REQUEST = 9002
 
@@ -551,7 +552,7 @@ class MainActivity : FlutterActivity() {
                         result.error("NO_URI", "Missing SAF uri", null)
                         return@setMethodCallHandler
                     }
-                    requestNotificationPermissionForImport()
+                    requestNotificationPermissionForFolderImport()
                     val startError = FolderImportService.start(
                         context = this,
                         treeUri = Uri.parse(uriStr),
@@ -572,10 +573,10 @@ class MainActivity : FlutterActivity() {
                             if (!closing && !isDestroyed) {
                                 try {
                                     when (outcome) {
-                                        is ImportResult.Imported -> result.success(outcome.path)
-                                        is ImportResult.Failed ->
+                                        is FolderImportResult.Imported -> result.success(outcome.path)
+                                        is FolderImportResult.Failed ->
                                             result.error("IMPORT_FAILED", outcome.message, null)
-                                        ImportResult.Cancelled ->
+                                        FolderImportResult.Cancelled ->
                                             result.error("IMPORT_CANCELLED", "Folder import cancelled", null)
                                     }
                                 } catch (e: RuntimeException) {
@@ -765,14 +766,14 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    private fun requestNotificationPermissionForImport() {
+    private fun requestNotificationPermissionForFolderImport() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
                 PackageManager.PERMISSION_GRANTED
         ) {
             requestPermissions(
                 arrayOf(Manifest.permission.POST_NOTIFICATIONS),
-                NOTIFICATION_PERMISSION_REQUEST,
+                FOLDER_IMPORT_NOTIFICATION_PERMISSION_REQUEST,
             )
         }
     }

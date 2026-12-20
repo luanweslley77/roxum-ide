@@ -17,10 +17,10 @@ import java.nio.file.SimpleFileVisitor
 import java.nio.file.attribute.BasicFileAttributes
 import java.util.UUID
 
-internal sealed interface ImportResult {
-    data class Imported(val path: String) : ImportResult
-    data class Failed(val message: String) : ImportResult
-    data object Cancelled : ImportResult
+internal sealed interface FolderImportResult {
+    data class Imported(val path: String) : FolderImportResult
+    data class Failed(val message: String) : FolderImportResult
+    data object Cancelled : FolderImportResult
 }
 
 /**
@@ -28,10 +28,10 @@ internal sealed interface ImportResult {
  * except for cancellation flags and open streams, which the worker thread
  * coordinates through [state].
  */
-internal class ImportRequest(
+internal class FolderImportRequest(
     val treeUri: Uri,
     val onProgress: (String, Long, Long) -> Unit,
-    val onResult: (ImportResult) -> Unit,
+    val onResult: (FolderImportResult) -> Unit,
 ) {
     private val state = Any()
     private val openStreams = mutableSetOf<Closeable>()
@@ -88,7 +88,7 @@ internal class ImportRequest(
                 stream.close()
             } catch (_: Exception) {
             }
-            throw ImportCancelled()
+            throw FolderImportCancelled()
         }
     }
 
@@ -99,7 +99,7 @@ internal class ImportRequest(
     /** Publishes the completed import unless a cancellation won the race. */
     fun publishIfNotCancelled(action: () -> Unit) {
         synchronized(state) {
-            if (cancelled) throw ImportCancelled()
+            if (cancelled) throw FolderImportCancelled()
             action()
         }
     }
@@ -113,7 +113,7 @@ internal class ImportRequest(
     }
 }
 
-internal class ImportCancelled : Exception()
+internal class FolderImportCancelled : Exception()
 
 internal object FolderImporter {
     private const val TAG = "FolderImporter"
@@ -143,31 +143,30 @@ internal object FolderImporter {
      * scan, which can take hours on remote providers. Progress therefore
      * reports copied bytes and processed items instead of a percentage.
      */
-    fun run(context: Context, request: ImportRequest): ImportResult {
+    fun run(context: Context, request: FolderImportRequest): FolderImportResult {
         val resolver = context.contentResolver
         val projectsRoot = File("/storage/emulated/0/Android/media/${context.packageName}/Projects")
         try {
             val rootEntry = queryRootEntry(resolver, request.treeUri)
             if (!rootEntry.isDirectory) {
-                return ImportResult.Failed("The selected item is not a folder")
+                return FolderImportResult.Failed("The selected item is not a folder")
             }
             val folderName = FolderImportNames.targetName(rootEntry.name)
-                ?: return ImportResult.Failed("The selected folder has an invalid name")
+                ?: return FolderImportResult.Failed("The selected folder has an invalid name")
             request.displayName = folderName
             if (!projectsRoot.exists() && !projectsRoot.mkdirs()) {
-                return ImportResult.Failed("Could not create the projects folder")
+                return FolderImportResult.Failed("Could not create the projects folder")
             }
             val target = File(projectsRoot, folderName)
             if (target.exists()) {
-                return ImportResult.Failed("A folder named $folderName already exists")
+                return FolderImportResult.Failed("A folder named $folderName already exists")
             }
-            // Hold off clone publication while this tree occupies the destination
-            // name; the reverse is also true because [PathAccess.reserve]
-            // refuses paths under an active lease.
+            // Hold a path lease while this tree occupies the destination name;
+            // PathAccess refuses overlapping reservations and leases.
             val lease = PathAccess.acquire(
                 context,
                 listOfNotNull(target.absolutePath, SafPaths.resolveLocalPath(request.treeUri)),
-            ) ?: return ImportResult.Failed("This path is currently unavailable")
+            ) ?: return FolderImportResult.Failed("This path is currently unavailable")
 
             // Imports are serialized in this process; any staging tree here was
             // left by an import whose process died mid-flight.
@@ -180,7 +179,7 @@ internal object FolderImporter {
                 val progress = ImportProgress(request)
                 progress.begin()
                 copyDirectory(resolver, request.treeUri, rootEntry, staging, request, progress)
-                if (request.cancelled) throw ImportCancelled()
+                if (request.cancelled) throw FolderImportCancelled()
                 progress.finish()
                 writeSourceMetadata(
                     File(staging, SOURCE_METADATA),
@@ -197,24 +196,24 @@ internal object FolderImporter {
                         throw IOException("Could not move the imported folder into place")
                     }
                 }
-                ImportResult.Imported(target.absolutePath)
-            } catch (_: ImportCancelled) {
-                ImportResult.Cancelled
+                FolderImportResult.Imported(target.absolutePath)
+            } catch (_: FolderImportCancelled) {
+                FolderImportResult.Cancelled
             } catch (e: Exception) {
-                if (request.cancelled) ImportResult.Cancelled else ImportResult.Failed(
+                if (request.cancelled) FolderImportResult.Cancelled else FolderImportResult.Failed(
                     e.message ?: "Could not import folder",
                 )
             } finally {
                 deleteTree(staging)
                 PathAccess.release(lease)
             }
-        } catch (_: ImportCancelled) {
-            return ImportResult.Cancelled
+        } catch (_: FolderImportCancelled) {
+            return FolderImportResult.Cancelled
         } catch (e: Exception) {
             return if (request.cancelled) {
-                ImportResult.Cancelled
+                FolderImportResult.Cancelled
             } else {
-                ImportResult.Failed(e.message ?: "Could not import folder")
+                FolderImportResult.Failed(e.message ?: "Could not import folder")
             }
         }
     }
@@ -260,10 +259,10 @@ internal object FolderImporter {
         treeUri: Uri,
         entry: SafEntry,
         destDir: File,
-        request: ImportRequest,
+        request: FolderImportRequest,
         progress: ImportProgress,
     ) {
-        if (request.cancelled) throw ImportCancelled()
+        if (request.cancelled) throw FolderImportCancelled()
         if (!destDir.exists() && !destDir.mkdirs()) {
             throw IOException("Could not create folder ${destDir.name}")
         }
@@ -278,7 +277,7 @@ internal object FolderImporter {
                 throw IOException("Storage provider returned no document ids")
             }
             while (it.moveToNext()) {
-                if (request.cancelled) throw ImportCancelled()
+                if (request.cancelled) throw FolderImportCancelled()
                 val rawId = if (!it.isNull(idIndex)) it.getString(idIndex) else null
                 val id = rawId
                     ?: throw IOException("Storage provider returned an invalid file")
@@ -320,10 +319,10 @@ internal object FolderImporter {
         id: String,
         name: String,
         dest: File,
-        request: ImportRequest,
+        request: FolderImportRequest,
         progress: ImportProgress,
     ) {
-        if (request.cancelled) throw ImportCancelled()
+        if (request.cancelled) throw FolderImportCancelled()
         dest.parentFile?.let { parent ->
             if (!parent.exists() && !parent.mkdirs()) {
                 throw IOException("Could not create folder ${parent.name}")
@@ -339,14 +338,14 @@ internal object FolderImporter {
             try {
                 val buffer = ByteArray(BUFFER_SIZE)
                 while (true) {
-                    if (request.cancelled) throw ImportCancelled()
+                    if (request.cancelled) throw FolderImportCancelled()
                     val read = input.read(buffer)
                     if (read < 0) break
-                    if (request.cancelled) throw ImportCancelled()
+                    if (request.cancelled) throw FolderImportCancelled()
                     output.write(buffer, 0, read)
                     progress.addBytes(read)
                 }
-                if (request.cancelled) throw ImportCancelled()
+                if (request.cancelled) throw FolderImportCancelled()
                 output.flush()
             } finally {
                 request.untrack(output)
@@ -364,7 +363,7 @@ internal object FolderImporter {
         }
     }
 
-    private class ImportProgress(private val request: ImportRequest) {
+    private class ImportProgress(private val request: FolderImportRequest) {
         private var bytes = 0L
         private var items = 0L
         private var lastAt = 0L

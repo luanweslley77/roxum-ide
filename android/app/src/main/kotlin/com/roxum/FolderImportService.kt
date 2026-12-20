@@ -19,12 +19,12 @@ import android.util.Log
 
 /**
  * Imports a SAF folder into shared Projects while the app is backgrounded or
- * the screen is off. Unlike the clone service, this service belongs to the
- * open app: closing the activity or removing its task cancels the import and
- * removes the unpublished staging tree.
+ * the screen is off. This service belongs to the open app: closing the
+ * activity or removing its task cancels the import and removes the unpublished
+ * staging tree.
  *
  * State is confined to the main thread; the copy worker only touches its
- * [ImportRequest] cancellation state and posts progress/results back here.
+ * [FolderImportRequest] cancellation state and posts progress/results back here.
  */
 class FolderImportService : Service() {
 
@@ -41,7 +41,7 @@ class FolderImportService : Service() {
         private const val ABORT_TIMEOUT_MS = 10_000L
 
         private val main = Handler(Looper.getMainLooper())
-        private var active: ImportRequest? = null
+        private var active: FolderImportRequest? = null
         private var activeProgress: Pair<Long, Long>? = null
 
         /** Current import state for a Flutter listener that attaches mid-run. */
@@ -66,10 +66,10 @@ class FolderImportService : Service() {
             context: Context,
             treeUri: Uri,
             onProgress: (String, Long, Long) -> Unit,
-            onResult: (ImportResult) -> Unit,
+            onResult: (FolderImportResult) -> Unit,
         ): String? {
             if (active != null) return "Another folder import is already running"
-            val request = ImportRequest(
+            val request = FolderImportRequest(
                 treeUri = treeUri,
                 onProgress = onProgress,
                 onResult = onResult,
@@ -78,7 +78,7 @@ class FolderImportService : Service() {
             activeProgress = null
             val timeout = Runnable {
                 if (active === request && !request.promoted) {
-                    finish(request, ImportResult.Failed("The background service could not start"))
+                    finish(request, FolderImportResult.Failed("The background service could not start"))
                 }
             }
             request.startTimeout = timeout
@@ -109,19 +109,19 @@ class FolderImportService : Service() {
             val request = active ?: return
             request.cancel()
             if (!request.started) {
-                finish(request, ImportResult.Cancelled)
+                finish(request, FolderImportResult.Cancelled)
                 return
             }
             if (request.cancelling) return
             request.cancelling = true
             val force = Runnable {
-                if (active === request) finish(request, ImportResult.Cancelled)
+                if (active === request) finish(request, FolderImportResult.Cancelled)
             }
             request.abortTimeout = force
             main.postDelayed(force, ABORT_TIMEOUT_MS)
         }
 
-        private fun finish(request: ImportRequest, result: ImportResult) {
+        private fun finish(request: FolderImportRequest, result: FolderImportResult) {
             if (active !== request) return
             active = null
             activeProgress = null
@@ -141,7 +141,7 @@ class FolderImportService : Service() {
         }
     }
 
-    private var session: ImportRequest? = null
+    private var session: FolderImportRequest? = null
     private var wakeLock: PowerManager.WakeLock? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -163,7 +163,7 @@ class FolderImportService : Service() {
         }
         session = request
         if (!promoteToForeground(buildNotification(request.displayName, 0L, 0L))) {
-            finish(request, ImportResult.Failed("The background service could not reach the foreground"))
+            finish(request, FolderImportResult.Failed("The background service could not reach the foreground"))
             stopSelfResult(startId)
             return START_NOT_STICKY
         }
@@ -187,7 +187,7 @@ class FolderImportService : Service() {
         val watchdog = Runnable {
             if (active === request) {
                 request.cancel()
-                finish(request, ImportResult.Failed("Folder import did not finish in time"))
+                finish(request, FolderImportResult.Failed("Folder import did not finish in time"))
             }
         }
         request.watchdog = watchdog
@@ -205,9 +205,9 @@ class FolderImportService : Service() {
                 FolderImporter.run(applicationContext, request)
             } catch (e: Exception) {
                 if (request.cancelled) {
-                    ImportResult.Cancelled
+                    FolderImportResult.Cancelled
                 } else {
-                    ImportResult.Failed(e.message ?: "Could not import folder")
+                    FolderImportResult.Failed(e.message ?: "Could not import folder")
                 }
             }
             main.post {
@@ -245,7 +245,7 @@ class FolderImportService : Service() {
             owned.watchdog = null
             owned.abortTimeout = null
             try {
-                owned.onResult(ImportResult.Cancelled)
+                owned.onResult(FolderImportResult.Cancelled)
             } catch (e: Throwable) {
                 Log.w(TAG, "Could not deliver folder import cancellation", e)
             }
@@ -262,7 +262,7 @@ class FolderImportService : Service() {
         super.onDestroy()
     }
 
-    private fun onProgress(request: ImportRequest, copied: Long, items: Long) {
+    private fun onProgress(request: FolderImportRequest, copied: Long, items: Long) {
         wakeLock?.acquire(WAKE_LOCK_TIMEOUT_MS)
         activeProgress = copied to items
         try {
