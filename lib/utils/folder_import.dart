@@ -33,7 +33,10 @@ String formatShortBytes(int bytes) {
     value /= 1024;
     unit++;
   }
-  return unit == 0 ? '$bytes B' : '${value.toStringAsFixed(1)} ${units[unit]}';
+  if (unit == 0) return '$bytes B';
+  // Keep the megabyte digit visible at GB/TB scale (e.g. 1.956 GB).
+  final decimals = unit >= 3 ? 3 : 1;
+  return '${value.toStringAsFixed(decimals)} ${units[unit]}';
 }
 
 /// Tracks folder imports over the native event stream and cancels them.

@@ -12,7 +12,6 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
-import android.text.format.Formatter
 import android.util.Log
 
 /**
@@ -303,7 +302,7 @@ class FolderImportService : Service() {
             getString(
                 R.string.folder_import_notification_copying_progress,
                 displayName,
-                Formatter.formatShortFileSize(this, copied),
+                formatProgressBytes(copied),
                 items,
             )
         } else {
