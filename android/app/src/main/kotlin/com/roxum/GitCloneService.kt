@@ -274,7 +274,7 @@ class GitCloneService : Service() {
     private fun buildNotification(repository: String?, percent: Int? = null): Notification {
         val name = repository ?: DEFAULT_REPOSITORY
         val builder = Notification.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_git_clone_notification)
+            .setSmallIcon(R.drawable.ic_background_progress_notification)
             .setContentTitle(getString(R.string.git_clone_notification_title))
             .setContentText(
                 if (percent != null) {
@@ -285,7 +285,7 @@ class GitCloneService : Service() {
             )
             .setContentIntent(openAppIntent())
             .addAction(
-                R.drawable.ic_git_clone_cancel,
+                R.drawable.ic_background_cancel,
                 getString(R.string.git_clone_notification_cancel),
                 cancelCloneIntent(),
             )

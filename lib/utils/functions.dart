@@ -22,7 +22,7 @@ import 'package:http/http.dart' as http;
 import 'package:path/path.dart' as path;
 import '../terminal/terminal.dart';
 import '../utils/constants.dart';
-import 'git_clone.dart';
+import 'path_access.dart';
 import '../utils/languages.dart';
 
 const Set<String> supportedImageExtensions = {
@@ -227,7 +227,7 @@ Future<void> _remapRecentEntriesToSharedStorage() async {
 
 Future<bool> migrateSharedStorageRoots() async {
   var migrated = false;
-  final lease = await GitClone.acquirePaths([projectDir]);
+  final lease = await PathAccess.acquirePaths([projectDir]);
   if (lease != null) {
     try {
       migrated = await _migrateDirectoryRoot(_legacyProjectDir, projectDir);
@@ -1608,7 +1608,7 @@ Future<Directory?> pickDir() async {
 
   if (treeUri == null) return null;
 
-  final projectPath = await saf.invokeMethod<String>('cloneSafDir', {
+  final projectPath = await saf.invokeMethod<String>('importSafDir', {
     'uri': treeUri,
   });
   if (projectPath == null) return null;
@@ -1650,10 +1650,10 @@ Future<File?> createFile(
 ) async {
   final fileDir = Directory(dirPath);
   final file = File("$dirPath/$filename");
-  final lease = await GitClone.acquirePaths([file.path]);
+  final lease = await PathAccess.acquirePaths([file.path]);
   if (lease == null) {
     if (context.mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text(clonePathUnavailable)));
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text(pathAccessUnavailable)));
     }
     return null;
   }

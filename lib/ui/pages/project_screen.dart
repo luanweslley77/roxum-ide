@@ -9,7 +9,7 @@ import 'package:roxum/utils/proj_temps.dart';
 import '../../bloc/ui_bloc/ui_bloc.dart';
 import '../../utils/constants.dart';
 import '../../utils/functions.dart';
-import '../../utils/git_clone.dart';
+import '../../utils/path_access.dart';
 import '../../utils/themes.dart';
 import 'downloads.dart';
 import '../widgets/small_widgets.dart';
@@ -33,7 +33,7 @@ class _ProjectScreenState extends State<ProjectScreen> {
   @override
   void initState() {
     super.initState();
-    GitClone.visibility.addListener(_refreshProjectList);
+    PathAccess.visibility.addListener(_refreshProjectList);
     _projectDirFuture = setupProjectDir();
     _projectDirFuture.then((_) {
       if (!mounted) return;
@@ -44,7 +44,7 @@ class _ProjectScreenState extends State<ProjectScreen> {
 
   @override
   void dispose() {
-    GitClone.visibility.removeListener(_refreshProjectList);
+    PathAccess.visibility.removeListener(_refreshProjectList);
     _projectDirWatcher?.cancel();
     _projectNameController.dispose();
     super.dispose();
@@ -76,7 +76,7 @@ class _ProjectScreenState extends State<ProjectScreen> {
         return [];
       }
       final directories = await projectDir.list().where((item) => item is Directory).cast<Directory>().toList();
-      final visible = await GitClone.visiblePaths(directories.map((directory) => directory.path));
+      final visible = await PathAccess.visiblePaths(directories.map((directory) => directory.path));
       directories.removeWhere((directory) => !visible.contains(directory.path));
       directories.sort((a, b) => b.statSync().modified.compareTo(a.statSync().modified));
       return directories;
@@ -85,10 +85,10 @@ class _ProjectScreenState extends State<ProjectScreen> {
     }
   }
 
-  Future<ClonePathLease?> _accessProjectPath(String target) async {
-    final lease = await GitClone.acquirePaths([target]);
+  Future<PathLease?> _accessProjectPath(String target) async {
+    final lease = await PathAccess.acquirePaths([target]);
     if (lease == null && mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text(clonePathUnavailable)));
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text(pathAccessUnavailable)));
     }
     return lease;
   }

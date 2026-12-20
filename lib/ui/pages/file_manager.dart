@@ -12,7 +12,7 @@ import 'package:path/path.dart' as path;
 import '../../bloc/ui_bloc/ui_bloc.dart';
 import '../../utils/constants.dart';
 import '../../utils/functions.dart';
-import '../../utils/git_clone.dart';
+import '../../utils/path_access.dart';
 import '../../utils/languages.dart';
 import '../../utils/themes.dart';
 import 'editor_page.dart';
@@ -44,14 +44,14 @@ class _FileManagerPageState extends State<FileManagerPage> {
   @override
   void initState() {
     super.initState();
-    GitClone.visibility.addListener(_visibilityChanged);
+    PathAccess.visibility.addListener(_visibilityChanged);
     _currentDir = Directory(widget.rootPath);
     _initialize();
   }
 
   @override
   void dispose() {
-    GitClone.visibility.removeListener(_visibilityChanged);
+    PathAccess.visibility.removeListener(_visibilityChanged);
     super.dispose();
   }
 
@@ -80,12 +80,12 @@ class _FileManagerPageState extends State<FileManagerPage> {
     final directory = _currentDir;
     final items = <FileSystemEntity>[];
     try {
-      if ((await GitClone.visiblePaths([directory.path])).isNotEmpty &&
+      if ((await PathAccess.visiblePaths([directory.path])).isNotEmpty &&
           await directory.exists()) {
         final entries = await directory.list(followLinks: false)
             .where((entity) => !path.basename(entity.path).startsWith('.'))
             .toList();
-        final visible = await GitClone.visiblePaths(entries.map((entity) => entity.path));
+        final visible = await PathAccess.visiblePaths(entries.map((entity) => entity.path));
         items.addAll(entries.where((entity) => visible.contains(entity.path)));
       }
     } on FileSystemException {
@@ -111,10 +111,10 @@ class _FileManagerPageState extends State<FileManagerPage> {
   }
 
   Future<void> _withPathAccess(String target, Future<void> Function() action) async {
-    final lease = await GitClone.acquirePaths([target]);
+    final lease = await PathAccess.acquirePaths([target]);
     if (lease == null) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text(clonePathUnavailable)));
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text(pathAccessUnavailable)));
       }
       return;
     }
@@ -519,7 +519,7 @@ class _FileManagerPageState extends State<FileManagerPage> {
   }
 
   Future<void> _openEntity(FileSystemEntity entity) async {
-    if ((await GitClone.visiblePaths([entity.path])).isEmpty || !mounted) return;
+    if ((await PathAccess.visiblePaths([entity.path])).isEmpty || !mounted) return;
     if (entity is Directory) {
       setState(() {
         _currentDir = entity;
@@ -701,7 +701,7 @@ class _FileManagerPageState extends State<FileManagerPage> {
   @override
   Widget build(BuildContext context) {
     final appTheme = context.watch<AppThemeBloc>().state.appTheme;
-    final visibleEntries = _entries.where((entry) => !GitClone.isHidden(entry.path)).toList();
+    final visibleEntries = _entries.where((entry) => !PathAccess.isHidden(entry.path)).toList();
     return Scaffold(
       appBar: AppBar(
         title: const Text('Mini File Manager'),

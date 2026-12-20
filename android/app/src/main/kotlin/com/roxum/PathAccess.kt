@@ -1,32 +1,64 @@
 package com.roxum
 
 import android.content.Context
-import android.net.Uri
-import android.os.Environment
 import android.os.Handler
 import android.os.Looper
-import android.provider.DocumentsContract
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
 import java.util.Locale
 
-/** Coordinates compatibility publication with structured file access in Roxum. */
-internal object CloneVisibility {
+/**
+ * Coordinates path reservations, leases and visibility for background file
+ * operations in Roxum. Feature-specific staging names are registered by the
+ * app entry point instead of being hard-coded here.
+ */
+internal object PathAccess {
+    private const val JOURNAL_PREFS = "path-access"
+    private const val LEGACY_JOURNAL_PREFS = "clone-publication"
+
     private val main = Handler(Looper.getMainLooper())
     private val leases = mutableMapOf<Int, List<String>>()
+    private val hiddenSegments = mutableSetOf<String>()
+    private val hiddenPrefixes = mutableSetOf<String>()
     private var nextLease = 0
     private var pending: Set<String>? = null
     private var liveReservation: String? = null
-    private val sharedRoot by lazy { Environment.getExternalStorageDirectory().canonicalFile.toPath() }
     var onChanged: ((List<String>) -> Unit)? = null // Main thread only.
 
+    @Synchronized
+    fun registerHiddenSegment(segment: String) {
+        hiddenSegments += segment.lowercase(Locale.ROOT)
+    }
+
+    @Synchronized
+    fun registerHiddenPrefix(prefix: String) {
+        hiddenPrefixes += prefix.lowercase(Locale.ROOT)
+    }
+
     private fun journal(context: Context) =
-        context.getSharedPreferences("clone-publication", Context.MODE_PRIVATE)
+        context.getSharedPreferences(JOURNAL_PREFS, Context.MODE_PRIVATE)
 
     private fun entries(context: Context): Set<String> {
-        return pending ?: journal(context).all.keys.toSet().also { pending = it }
+        pending?.let { return it }
+        val prefs = journal(context)
+        var keys = prefs.all.keys.toSet()
+        if (keys.isEmpty()) {
+            // Carry forward reservations written under the old journal name.
+            val legacy = context.getSharedPreferences(LEGACY_JOURNAL_PREFS, Context.MODE_PRIVATE)
+            val legacyKeys = legacy.all.keys.toSet()
+            if (legacyKeys.isNotEmpty()) {
+                val editor = prefs.edit().clear()
+                legacyKeys.forEach { editor.putBoolean(it, true) }
+                if (editor.commit()) {
+                    legacy.edit().clear().apply()
+                    keys = legacyKeys
+                }
+            }
+        }
+        pending = keys
+        return keys
     }
 
     private fun save(context: Context, target: String, blocked: Boolean): Boolean {
@@ -44,7 +76,11 @@ internal object CloneVisibility {
         val normalized = path.trimEnd('/')
         // Treat case aliases conservatively on Android's emulated storage,
         // including the interval before mkdir makes its final casing observable.
-        return if (contains(sharedRoot.toString(), normalized)) normalized.lowercase(Locale.ROOT) else normalized
+        return if (contains(SafPaths.sharedStorageRoot.toString(), normalized)) {
+            normalized.lowercase(Locale.ROOT)
+        } else {
+            normalized
+        }
     }
 
     private fun contains(parent: String, child: String): Boolean =
@@ -55,8 +91,11 @@ internal object CloneVisibility {
         return listOf(file.toPath().normalize().toString(), file.canonicalPath).map(::key)
     }
 
-    private fun isStaging(path: String): Boolean =
-        path.split('/').any { it.equals(GitClone.STAGING_NAME, ignoreCase = true) }
+    private fun isHiddenPath(path: String): Boolean =
+        path.split('/').any { part ->
+            val lower = part.lowercase(Locale.ROOT)
+            lower in hiddenSegments || hiddenPrefixes.any { lower.startsWith(it) }
+        }
 
     @Synchronized
     fun snapshot(context: Context): List<String> = entries(context).toList()
@@ -72,14 +111,14 @@ internal object CloneVisibility {
         val blocked = entries(context).map(::key)
         return paths.filter { path ->
             val names = if (blocked.isEmpty()) listOf(key(path)) else aliases(path)
-            names.none { isStaging(it) || blocked.any { blockedPath -> contains(blockedPath, it) } }
+            names.none { isHiddenPath(it) || blocked.any { blockedPath -> contains(blockedPath, it) } }
         }
     }
 
     @Synchronized
     fun acquire(context: Context, paths: List<String>): Int? {
         val requested = paths.flatMap(::aliases)
-        if (requested.any(::isStaging)) return null
+        if (requested.any(::isHiddenPath)) return null
         if (conflicts(context, requested)) {
             forgetMissing(context)
             if (conflicts(context, requested)) return null
@@ -126,32 +165,6 @@ internal object CloneVisibility {
             if (target != liveReservation && Files.notExists(File(target).toPath(), NOFOLLOW_LINKS)) {
                 save(context, target, blocked = false)
             }
-        }
-    }
-
-    fun supportsFallback(parent: Path): Boolean {
-        return parent.startsWith(sharedRoot)
-    }
-
-    /** Map only providers whose URI identifies a local filesystem path. */
-    fun storagePath(uri: Uri): String? {
-        if (uri.scheme == "file") return uri.path?.takeIf { File(it).isAbsolute }
-        if (uri.scheme != "content") return null
-        val authority = uri.authority?.substringAfter('@')
-        if (authority != "com.android.externalstorage.documents" &&
-            authority != "com.android.providers.downloads.documents"
-        ) return null
-        val id = when {
-            "document" in uri.pathSegments -> DocumentsContract.getDocumentId(uri)
-            DocumentsContract.isTreeUri(uri) -> DocumentsContract.getTreeDocumentId(uri)
-            else -> return null
-        }
-        return when (authority) {
-            "com.android.externalstorage.documents" -> id.takeIf { it.startsWith("primary:") }
-                ?.substringAfter(':')?.let { File(Environment.getExternalStorageDirectory(), it).path }
-            "com.android.providers.downloads.documents" -> id.takeIf { it.startsWith("raw:/") }
-                ?.removePrefix("raw:")
-            else -> null
         }
     }
 }

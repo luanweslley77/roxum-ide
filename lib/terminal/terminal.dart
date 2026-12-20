@@ -14,7 +14,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../bloc/ui_bloc/ui_bloc.dart';
 import '../utils/constants.dart';
 import '../utils/functions.dart';
-import '../utils/git_clone.dart';
+import '../utils/path_access.dart';
 import '../utils/themes.dart';
 
 class SetupTerminal extends StatefulWidget {
@@ -664,9 +664,9 @@ class _SetupTerminalState extends State<SetupTerminal> {
     };
 
     final templatePath = widget.templatePath;
-    final lease = templatePath == null ? null : await GitClone.acquirePaths([templatePath]);
+    final lease = templatePath == null ? null : await PathAccess.acquirePaths([templatePath]);
     if (templatePath != null && lease == null) {
-      runtime.terminal.write('\r\n$clonePathUnavailable');
+      runtime.terminal.write('\r\n$pathAccessUnavailable');
       return;
     }
     if (templatePath != null && (!mounted || !sessionRuntimes.containsKey(runtime.sessionId))) {

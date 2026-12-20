@@ -7,7 +7,7 @@ import 'package:path/path.dart' as path;
 import 'package:roxum/bloc/repo_bloc/repo_bloc.dart';
 import 'package:roxum/bloc/ui_bloc/ui_bloc.dart';
 import 'package:roxum/utils/functions.dart';
-import 'package:roxum/utils/git_clone.dart';
+import 'package:roxum/utils/path_access.dart';
 import 'package:roxum/utils/themes.dart';
 import 'package:vscode_material_icon_theme/vscode_material_icon_theme.dart';
 
@@ -70,14 +70,14 @@ class _DirectoryTreeViewerState extends State<DirectoryTreeViewerCustom> {
   @override
   void initState() {
     super.initState();
-    GitClone.visibility.addListener(_refreshCloneVisibility);
+    PathAccess.visibility.addListener(_refreshPathVisibility);
   }
 
-  void _refreshCloneVisibility() => setState(() {});
+  void _refreshPathVisibility() => setState(() {});
 
   @override
   void dispose() {
-    GitClone.visibility.removeListener(_refreshCloneVisibility);
+    PathAccess.visibility.removeListener(_refreshPathVisibility);
     _controller.dispose();
     _renameController.dispose();
     super.dispose();
@@ -182,10 +182,10 @@ class _DirectoryTreeViewerState extends State<DirectoryTreeViewerCustom> {
   }
 
   Future<void> _changePaths(List<String> paths, void Function() action) async {
-    final lease = await GitClone.acquirePaths(paths);
+    final lease = await PathAccess.acquirePaths(paths);
     if (lease == null) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text(clonePathUnavailable)));
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text(pathAccessUnavailable)));
       }
       return;
     }
@@ -498,7 +498,7 @@ class _DirectoryTreeViewerState extends State<DirectoryTreeViewerCustom> {
     required bool isLast,
   }) {
     final entries = directory.listSync();
-    entries.removeWhere((entry) => GitClone.isHidden(entry.path));
+    entries.removeWhere((entry) => PathAccess.isHidden(entry.path));
     entries.sort((a, b) {
       if (a is Directory && b is File) return -1;
       if (a is File && b is Directory) return 1;
@@ -845,7 +845,7 @@ class _DirectoryTreeViewerState extends State<DirectoryTreeViewerCustom> {
     try {
       final entries = directory.listSync(recursive: true);
       for (final entry in entries) {
-        if (entry is Directory && !GitClone.isHidden(entry.path)) {
+        if (entry is Directory && !PathAccess.isHidden(entry.path)) {
           paths.add(entry.path);
         }
       }

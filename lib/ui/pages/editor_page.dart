@@ -24,7 +24,7 @@ import '../../terminal/terminal.dart';
 import '../../utils/constants.dart';
 import '../../utils/languages.dart';
 import '../../utils/functions.dart';
-import '../../utils/git_clone.dart';
+import '../../utils/path_access.dart';
 import '../../utils/themes.dart';
 import 'mdview.dart';
 import 'webview.dart';
@@ -75,12 +75,12 @@ class _EditorAccess extends StatefulWidget {
 }
 
 class _EditorAccessState extends State<_EditorAccess> {
-  late final Future<ClonePathLease?> _access;
+  late final Future<PathLease?> _access;
 
   @override
   void initState() {
     super.initState();
-    _access = GitClone.acquirePaths(widget.paths);
+    _access = PathAccess.acquirePaths(widget.paths);
   }
 
   @override
@@ -90,14 +90,14 @@ class _EditorAccessState extends State<_EditorAccess> {
   }
 
   @override
-  Widget build(BuildContext context) => FutureBuilder<ClonePathLease?>(
+  Widget build(BuildContext context) => FutureBuilder<PathLease?>(
     future: _access,
     builder: (context, access) {
       if (access.hasData) return widget.editor;
       return Scaffold(
         appBar: AppBar(),
         body: Center(child: access.connectionState == ConnectionState.done
-            ? const Text(clonePathUnavailable)
+            ? const Text(pathAccessUnavailable)
             : const CircularProgressIndicator()),
       );
     },
@@ -130,7 +130,7 @@ class _EditorPageState extends State<_EditorPage> with TickerProviderStateMixin,
   final Map<CodeForgeController, VoidCallback> _diagnosticListeners = {};
   final Set<CodeForgeController> _dirtyControllers = {};
   final Map<CodeForgeController, int> _lastErrorCountByController = {};
-  final Set<ClonePathLease> _fileAccess = {};
+  final Set<PathLease> _fileAccess = {};
   late final TextEditingController createFileController, findWordController;
   late final TextEditingController replaceWordController, apiUrlController;
   late final TabController apiTabController, paramTabController;
@@ -604,13 +604,13 @@ class _EditorPageState extends State<_EditorPage> with TickerProviderStateMixin,
       return;
     }
 
-    final lease = await GitClone.acquirePaths([file.path]);
+    final lease = await PathAccess.acquirePaths([file.path]);
     if (!actionContext.mounted || !mounted) {
       await lease?.release();
       return;
     }
     if (lease == null) {
-      ScaffoldMessenger.of(actionContext).showSnackBar(const SnackBar(content: Text(clonePathUnavailable)));
+      ScaffoldMessenger.of(actionContext).showSnackBar(const SnackBar(content: Text(pathAccessUnavailable)));
       return;
     }
     _fileAccess.add(lease);

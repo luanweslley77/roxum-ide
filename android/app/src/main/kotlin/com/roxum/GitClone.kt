@@ -2,7 +2,6 @@ package com.roxum
 
 import android.content.Context
 import android.content.pm.ApplicationInfo
-import android.os.Build
 import android.provider.Settings
 import android.system.Os
 import android.system.OsConstants
@@ -22,28 +21,6 @@ import java.nio.file.attribute.BasicFileAttributes
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.roundToInt
-
-/**
- * Directory holding the bundled tool libraries (`libloader.so`, `libgit.so`, ...).
- *
- * Normally that is the primary ABI's native library directory. When it has no
- * `libloader.so` - an x86_64 build carrying the ARM64 tools, extracted by
- * legacy packaging next to the x86_64 libs - fall back to the sibling
- * directory of a supported ABI that does contain it. Executing those tools
- * then relies on the platform's native-bridge translation (present on the
- * x86_64 emulator); without a bridge the exec fails exactly as it would
- * with the files simply missing, so this never makes a device worse.
- */
-internal object ToolLibraryPath {
-    fun resolve(app: ApplicationInfo): String {
-        val nativeDir = app.nativeLibraryDir ?: return ""
-        if (File(nativeDir, "libloader.so").exists()) return nativeDir
-        val parent = File(nativeDir).parent ?: return nativeDir
-        return Build.SUPPORTED_ABIS.firstOrNull { abi ->
-            File(parent, "$abi/libloader.so").exists()
-        }?.let { File(parent, it).path } ?: nativeDir
-    }
-}
 
 internal sealed interface CloneResult {
     data class Ready(val path: String, val existing: Boolean) : CloneResult
@@ -217,8 +194,8 @@ internal class GitClone(
             checkNotNull(repository)
             val target = parent.resolve(name)
             // A prior interrupted target stays blocked as long as it exists.
-            CloneVisibility.forgetMissing(context)
-            if (CloneVisibility.isBlocked(context, target)) {
+            PathAccess.forgetMissing(context)
+            if (PathAccess.isBlocked(context, target)) {
                 incompleteDestination()
             } else if (Files.exists(target, NOFOLLOW_LINKS)) {
                 existing(target)
@@ -237,7 +214,7 @@ internal class GitClone(
                 val attempt = Files.createDirectory(stagingRoot.resolve("attempt-${bootCount(context)}-$suffix"))
                 staging = attempt
                 val publicationError = checkPublication(attempt, parent)
-                val compatibility = incompatible(publicationError) && CloneVisibility.supportsFallback(parent)
+                val compatibility = incompatible(publicationError) && SafPaths.isOnSharedStorage(parent)
                 when {
                     publicationError != 0 && !compatibility -> publicationFailure(publicationError)
                     cancelled -> CloneResult.Cancelled
@@ -296,7 +273,7 @@ internal class GitClone(
     private fun publish(context: Context, staging: Path, target: Path): CloneResult {
         if (!decision.compareAndSet(Decision.Running, Decision.Moving())) return CloneResult.Cancelled
         val error = ClonePublication.move(staging, target)
-        val fallback = incompatible(error) && CloneVisibility.supportsFallback(target.parent)
+        val fallback = incompatible(error) && SafPaths.isOnSharedStorage(target.parent)
         decision.updateAndGet { current ->
             if (!fallback) Decision.Finishing
             else (current as Decision.Moving).requestedCancellation?.let { Decision.Cancelled(it) } ?: Decision.Running
@@ -310,12 +287,12 @@ internal class GitClone(
 
     private fun fill(context: Context, checkout: Path, target: Path): CloneResult {
         if (cancelled) return CloneResult.Cancelled
-        if (!CloneVisibility.reserve(context, target)) {
+        if (!PathAccess.reserve(context, target)) {
             return CloneResult.Failed("git clone failed: could not reserve the destination for publication")
         }
         try {
             val result = ClonePublication.fill(checkout, target, this)
-            if (result == ClonePublication.FillResult.Retained || !CloneVisibility.releaseReservation(context, target)) {
+            if (result == ClonePublication.FillResult.Retained || !PathAccess.releaseReservation(context, target)) {
                 // Report the surviving reservation even after cancellation.
                 decision.set(Decision.Finishing)
                 return incompleteDestination()
@@ -326,7 +303,7 @@ internal class GitClone(
                 else -> CloneResult.Failed("git clone failed: could not fill the destination safely")
             }
         } finally {
-            CloneVisibility.finishReservation()
+            PathAccess.finishReservation()
         }
     }
 

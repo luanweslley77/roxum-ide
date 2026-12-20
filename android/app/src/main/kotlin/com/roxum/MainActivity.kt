@@ -56,7 +56,8 @@ class MainActivity : FlutterActivity() {
     private val PFD_CHANNEL = "roxum/pfd"
     private val PFD_EVENTS_CHANNEL = "roxum/pfd_events"
     private val SYSTEM_UI_CHANNEL = "roxum/system_ui"
-    private val CLONE_CHANNEL = "roxum/git_clone"
+    private val GIT_CLONE_CHANNEL = "roxum/git_clone"
+    private val PATH_ACCESS_CHANNEL = "roxum/path_access"
     private val PICK_DOCUMENT_REQUEST = 9001
     private val NOTIFICATION_PERMISSION_REQUEST = 9002
 
@@ -297,6 +298,7 @@ class MainActivity : FlutterActivity() {
         // Register the same set explicitly, skipping only llama when its
         // native library is absent for the running ABI.
         registerPluginsExceptUnsupportedLlama(flutterEngine)
+        PathAccess.registerHiddenSegment(GitClone.STAGING_NAME)
 
         MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
@@ -320,7 +322,7 @@ class MainActivity : FlutterActivity() {
 
         EventChannel(
             flutterEngine.dartExecutor.binaryMessenger,
-            "$CLONE_CHANNEL/progress",
+            "$GIT_CLONE_CHANNEL/progress",
         ).setStreamHandler(object : EventChannel.StreamHandler {
             override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
                 val sink: (String, Double) -> Unit = { id, progress ->
@@ -335,21 +337,53 @@ class MainActivity : FlutterActivity() {
 
         EventChannel(
             flutterEngine.dartExecutor.binaryMessenger,
-            "$CLONE_CHANNEL/visibility",
+            "$PATH_ACCESS_CHANNEL/visibility",
         ).setStreamHandler(object : EventChannel.StreamHandler {
             override fun onListen(arguments: Any?, events: EventChannel.EventSink) {
                 val sink: (List<String>) -> Unit = { events.success(it) }
-                cloneVisibilitySink = sink
-                CloneVisibility.onChanged = sink
-                sink(CloneVisibility.snapshot(applicationContext))
+                pathAccessVisibilitySink = sink
+                PathAccess.onChanged = sink
+                sink(PathAccess.snapshot(applicationContext))
             }
 
-            override fun onCancel(arguments: Any?) = detachCloneVisibility()
+            override fun onCancel(arguments: Any?) = detachPathAccessVisibility()
         })
 
         MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
-            CLONE_CHANNEL,
+            PATH_ACCESS_CHANNEL,
+        ).setMethodCallHandler { call, result ->
+            when (call.method) {
+                "blockedPaths" -> {
+                    PathAccess.forgetMissing(applicationContext)
+                    result.success(PathAccess.snapshot(applicationContext))
+                }
+                "visiblePaths", "acquirePaths" -> {
+                    val paths = call.argument<List<String>>("paths").orEmpty()
+                    try {
+                        if (call.method == "visiblePaths") {
+                            result.success(PathAccess.visible(applicationContext, paths))
+                        } else {
+                            val lease = PathAccess.acquire(applicationContext, paths)
+                            if (lease != null) pathAccessLeases.add(lease)
+                            result.success(lease)
+                        }
+                    } catch (_: Exception) {
+                        result.error("PATH_ACCESS", "Could not validate project paths", null)
+                    }
+                }
+                "releasePaths" -> {
+                    val lease = call.argument<Int>("lease")
+                    if (lease != null && pathAccessLeases.remove(lease)) PathAccess.release(lease)
+                    result.success(null)
+                }
+                else -> result.notImplemented()
+            }
+        }
+
+        MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            GIT_CLONE_CHANNEL,
         ).setMethodCallHandler { call, result ->
             when (call.method) {
                 "notificationsEnabled" -> result.success(notificationsEnabled())
@@ -380,29 +414,6 @@ class MainActivity : FlutterActivity() {
                     }
                 }
                 "cancel" -> result.success(call.argument<String>("id")?.let(GitCloneService::cancel) ?: false)
-                "blockedPaths" -> {
-                    CloneVisibility.forgetMissing(applicationContext)
-                    result.success(CloneVisibility.snapshot(applicationContext))
-                }
-                "visiblePaths", "acquirePaths" -> {
-                    val paths = call.argument<List<String>>("paths").orEmpty()
-                    try {
-                        if (call.method == "visiblePaths") {
-                            result.success(CloneVisibility.visible(applicationContext, paths))
-                        } else {
-                            val lease = CloneVisibility.acquire(applicationContext, paths)
-                            if (lease != null) cloneAccessLeases.add(lease)
-                            result.success(lease)
-                        }
-                    } catch (_: Exception) {
-                        result.error("CLONE_ACCESS", "Could not validate project paths", null)
-                    }
-                }
-                "releasePaths" -> {
-                    val lease = call.argument<Int>("lease")
-                    if (lease != null && cloneAccessLeases.remove(lease)) CloneVisibility.release(lease)
-                    result.success(null)
-                }
                 "discardAbandoned" -> {
                     val location = call.argument<String>("location")
                     if (!location.isNullOrEmpty()) {
@@ -518,7 +529,7 @@ class MainActivity : FlutterActivity() {
                     }.start()
                 }
 
-                "cloneSafDir" -> {
+                "importSafDir" -> {
                     val uriStr = call.argument<String>("uri")
                     if (uriStr == null) {
                         result.error("NO_URI", "Missing SAF uri", null)
@@ -527,7 +538,7 @@ class MainActivity : FlutterActivity() {
                     val progress = showProgressDialog("Importing folder...")
                     Thread {
                         try {
-                            val path = cloneSafDir(Uri.parse(uriStr), progress)
+                            val path = importSafDir(Uri.parse(uriStr), progress)
                             runOnUiThread {
                                 dismissProgressDialog(progress)
                                 result.success(path)
@@ -535,7 +546,7 @@ class MainActivity : FlutterActivity() {
                         } catch (e: Exception) {
                             runOnUiThread {
                                 dismissProgressDialog(progress)
-                                result.error("CLONE_FAILED", e.message, null)
+                                result.error("IMPORT_FAILED", e.message, null)
                             }
                         }
                     }.start()
@@ -551,7 +562,7 @@ class MainActivity : FlutterActivity() {
                     }
                     try {
                         val sourceUri = Uri.parse(uriStr)
-                        val lease = acquireSafPaths(sourceUri, localPath)
+                        val lease = acquireSafPathLease(sourceUri, localPath)
                         try {
                             if (isDirectory) {
                                 val tree = DocumentFile.fromTreeUri(this, sourceUri)
@@ -561,7 +572,7 @@ class MainActivity : FlutterActivity() {
                                 syncFileToUri(File(localPath), sourceUri)
                             }
                         } finally {
-                            CloneVisibility.release(lease)
+                            PathAccess.release(lease)
                         }
                         result.success(true)
                     } catch (e: Exception) {
@@ -659,9 +670,9 @@ class MainActivity : FlutterActivity() {
         splitInstallService.unregisterListener()
         pfdEventSink = null
         detachCloneProgress()
-        detachCloneVisibility()
-        cloneAccessLeases.forEach(CloneVisibility::release)
-        cloneAccessLeases.clear()
+        detachPathAccessVisibility()
+        pathAccessLeases.forEach(PathAccess::release)
+        pathAccessLeases.clear()
         pendingNotificationPermissionResult?.success(notificationsEnabled())
         pendingNotificationPermissionResult = null
         super.onDestroy()
@@ -672,12 +683,12 @@ class MainActivity : FlutterActivity() {
         cloneProgressSink = null
     }
 
-    private var cloneVisibilitySink: ((List<String>) -> Unit)? = null
-    private val cloneAccessLeases = mutableSetOf<Int>()
+    private var pathAccessVisibilitySink: ((List<String>) -> Unit)? = null
+    private val pathAccessLeases = mutableSetOf<Int>()
 
-    private fun detachCloneVisibility() {
-        if (CloneVisibility.onChanged === cloneVisibilitySink) CloneVisibility.onChanged = null
-        cloneVisibilitySink = null
+    private fun detachPathAccessVisibility() {
+        if (PathAccess.onChanged === pathAccessVisibilitySink) PathAccess.onChanged = null
+        pathAccessVisibilitySink = null
     }
 
     private fun notificationsEnabled(): Boolean {
@@ -795,14 +806,14 @@ class MainActivity : FlutterActivity() {
         result.success(uri.toString())
     }
 
-    private fun acquireSafPaths(uri: Uri, vararg paths: String): Int =
-        CloneVisibility.acquire(applicationContext, paths.toList() + listOfNotNull(CloneVisibility.storagePath(uri)))
-            ?: throw IllegalStateException("This path is reserved for an unfinished clone")
+    private fun acquireSafPathLease(uri: Uri, vararg paths: String): Int =
+        PathAccess.acquire(applicationContext, paths.toList() + listOfNotNull(SafPaths.resolveLocalPath(uri)))
+            ?: throw IllegalStateException("This path is currently unavailable")
 
     private fun exportSafFile(treeUri: Uri, name: String, bytes: ByteArray): String {
-        val target = CloneVisibility.storagePath(treeUri)?.let { File(it, name).path }
-        val lease = CloneVisibility.acquire(applicationContext, listOfNotNull(target))
-            ?: throw IllegalStateException("This path is reserved for an unfinished clone")
+        val target = SafPaths.resolveLocalPath(treeUri)?.let { File(it, name).path }
+        val lease = PathAccess.acquire(applicationContext, listOfNotNull(target))
+            ?: throw IllegalStateException("This path is currently unavailable")
         try {
             val tree = DocumentFile.fromTreeUri(this, treeUri)
                 ?: throw IllegalArgumentException("Invalid SAF tree URI")
@@ -814,11 +825,11 @@ class MainActivity : FlutterActivity() {
             output.use { it.write(bytes) }
             return file.uri.toString()
         } finally {
-            CloneVisibility.release(lease)
+            PathAccess.release(lease)
         }
     }
 
-    private fun cloneSafDir(treeUri: Uri, progress: ProgressDialogHandle): String {
+    private fun importSafDir(treeUri: Uri, progress: ProgressDialogHandle): String {
         val src = DocumentFile.fromTreeUri(this, treeUri)
             ?: throw IllegalArgumentException("Invalid SAF tree URI")
 
@@ -826,7 +837,7 @@ class MainActivity : FlutterActivity() {
         if (!projectsRoot.exists()) projectsRoot.mkdirs()
 
         val target = File(projectsRoot, src.name ?: "ImportedProject")
-        val lease = acquireSafPaths(treeUri, target.absolutePath)
+        val lease = acquireSafPathLease(treeUri, target.absolutePath)
         try {
             val totalBytes = calculateDocumentBytes(src)
             val copiedBytes = AtomicLong(0L)
@@ -841,7 +852,7 @@ class MainActivity : FlutterActivity() {
             )
             return target.absolutePath
         } finally {
-            CloneVisibility.release(lease)
+            PathAccess.release(lease)
         }
     }
 
@@ -1050,7 +1061,7 @@ class MainActivity : FlutterActivity() {
             ?: "shared_file"
         val targetFile = if (replace) File(targetRoot, sanitizedName) else buildUniqueFile(targetRoot, sanitizedName)
         val metadata = File("${targetFile.absolutePath}.roxum_source.json")
-        val lease = acquireSafPaths(uri, targetFile.absolutePath, metadata.absolutePath)
+        val lease = acquireSafPathLease(uri, targetFile.absolutePath, metadata.absolutePath)
         val totalBytes = queryUriSize(uri)
 
         return try {
@@ -1066,7 +1077,7 @@ class MainActivity : FlutterActivity() {
         } catch (_: Exception) {
             null
         } finally {
-            CloneVisibility.release(lease)
+            PathAccess.release(lease)
         }
     }
 

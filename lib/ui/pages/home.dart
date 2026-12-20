@@ -26,6 +26,7 @@ import 'contribute.dart';
 import 'github_page.dart';
 import '../../utils/constants.dart';
 import '../../utils/functions.dart';
+import '../../utils/path_access.dart';
 import '../../utils/git_clone.dart';
 import '../../utils/languages.dart';
 import '../../utils/themes.dart';
@@ -50,14 +51,14 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    GitClone.visibility.addListener(_refreshCloneVisibility);
+    PathAccess.visibility.addListener(_refreshPathVisibility);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _openPendingSharedFile();
       _maybeShowStorageMigrationNotice();
     });
   }
 
-  void _refreshCloneVisibility() => setState(() {});
+  void _refreshPathVisibility() => setState(() {});
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
@@ -164,7 +165,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
 
   @override
   void dispose() {
-    GitClone.visibility.removeListener(_refreshCloneVisibility);
+    PathAccess.visibility.removeListener(_refreshPathVisibility);
     WidgetsBinding.instance.removeObserver(this);
     createFileController.dispose();
     super.dispose();
@@ -1397,7 +1398,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                                 .whereType<Map<String, dynamic>>()
                                 .toList();
                             final recentData = allRecent
-                                .where((entry) => !GitClone.isHidden(entry['path'] as String))
+                                .where((entry) => !PathAccess.isHidden(entry['path'] as String))
                                 .toList();
                             return recentData.isEmpty
                               ? Text(

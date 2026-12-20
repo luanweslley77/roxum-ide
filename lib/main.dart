@@ -10,6 +10,7 @@ import 'bloc/repo_bloc/repo_bloc.dart';
 import 'bloc/ui_bloc/ui_bloc.dart';
 import 'ui/pages/start_screen.dart';
 import 'ui/widgets/system_edge_gesture_guard.dart';
+import 'utils/path_access.dart';
 import 'utils/functions.dart';
 import 'utils/git_clone.dart';
 import 'utils/themes.dart';
@@ -19,7 +20,8 @@ Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await migrateSharedStorageRoots();
   if (defaultTargetPlatform == TargetPlatform.android) {
-    await GitClone.watchVisibility();
+    PathAccess.registerHiddenSegment(cloneStagingDirectoryName);
+    await PathAccess.watchVisibility();
     unawaited(GitClone.discardAbandoned(projectDir));
   }
   final recent = await getRecent();
