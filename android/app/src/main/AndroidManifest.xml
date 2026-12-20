@@ -24,7 +24,7 @@
             android:name=".GitCloneService"
             android:exported="false"
             android:foregroundServiceType="dataSync"
-            android:stopWithTask="true"
+            android:stopWithTask="false"
         />
         <activity
             android:name=".MainActivity"

@@ -38,7 +38,19 @@ class GitCloneService : Service() {
 
         // Channel entry points and service lifecycle callbacks run on the main thread.
         private var active: GitClone? = null
+        @Volatile
+        private var activePercent: Int? = null
         internal var progressSink: ((String, Double) -> Unit)? = null
+
+        /** Info for a Flutter engine that reattaches after the app task was removed. */
+        internal fun activeInfo(): Map<String, Any?>? {
+            val clone = active ?: return null
+            return mapOf(
+                "id" to clone.id,
+                "name" to (clone.repository ?: DEFAULT_REPOSITORY),
+                "percent" to activePercent,
+            )
+        }
 
         internal fun start(context: Context, clone: GitClone) {
             if (active != null) {
@@ -86,8 +98,24 @@ class GitCloneService : Service() {
 
         private fun finish(clone: GitClone, result: CloneResult) {
             if (active !== clone) return
+            activePercent = null
+            deliverProgress(clone.id, -1.0)
             active = null
-            clone.reply(result)
+            try {
+                clone.reply(result)
+            } catch (e: Throwable) {
+                // The Flutter engine that started the clone can be gone after
+                // the task is removed; the service still has to stop cleanly.
+                Log.w(TAG, "Could not deliver clone result", e)
+            }
+        }
+
+        private fun deliverProgress(id: String, value: Double) {
+            try {
+                progressSink?.invoke(id, value)
+            } catch (e: Throwable) {
+                Log.w(TAG, "Could not deliver clone progress", e)
+            }
         }
     }
 
@@ -133,13 +161,14 @@ class GitCloneService : Service() {
             session = clone
             lastNotifiedPercent = -1
             lastNotificationAt = 0L
+            activePercent = null
             main.postDelayed(timeLimit, CLONE_TIMEOUT_MS)
             Thread({
                 val result = clone.run(applicationContext) { value ->
                     main.post {
                         if (session === clone && !clone.cancelled) {
                             onProgress(value)
-                            progressSink?.invoke(clone.id, value)
+                            deliverProgress(clone.id, value)
                         }
                     }
                 }
@@ -147,7 +176,7 @@ class GitCloneService : Service() {
                     if (session === clone) {
                         main.removeCallbacks(timeLimit)
                         if (result is CloneResult.Ready && !result.existing) {
-                            progressSink?.invoke(clone.id, 1.0)
+                            deliverProgress(clone.id, 1.0)
                         }
                         session = null
                         stopSelf()
@@ -184,6 +213,7 @@ class GitCloneService : Service() {
         wakeLock?.acquire(WAKE_LOCK_TIMEOUT_MS)
         val current = session ?: return
         val percent = (value * 100).roundToInt().coerceIn(0, 100)
+        activePercent = percent
         if (percent == lastNotifiedPercent) return
         val now = SystemClock.uptimeMillis()
         // Git reports progress many times per second; Android drops updates

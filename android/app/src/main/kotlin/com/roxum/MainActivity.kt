@@ -353,6 +353,7 @@ class MainActivity : FlutterActivity() {
         ).setMethodCallHandler { call, result ->
             when (call.method) {
                 "notificationsEnabled" -> result.success(notificationsEnabled())
+                "activeClone" -> result.success(GitCloneService.activeInfo())
                 "promptNotificationPermissionIfNew" ->
                     promptNotificationPermissionIfNew(result)
                 "openNotificationSettings" -> {
