@@ -13,6 +13,9 @@ import 'package:roxum/bloc/ui_bloc/ui_bloc.dart';
 import 'package:roxum/ui/pages/editor_page.dart';
 import 'package:roxum/utils/constants.dart';
 import 'package:roxum/utils/functions.dart';
+import 'package:roxum/cloning_button.dart';
+import 'package:roxum/l10n/app_localizations.dart';
+import 'package:roxum/ui/widgets/clone_status.dart';
 import 'package:roxum/utils/git_clone.dart';
 import 'package:roxum/utils/github_language_colors.dart';
 import 'package:roxum/utils/themes.dart';
@@ -159,150 +162,106 @@ class _GithubPageState extends State<GithubPage> {
     );
   }
 
-  Future<void> _cloneRepository(BuildContext context, Map<String, dynamic> repo, AppTheme appTheme) async {
-    String repoUrl = repo['clone_url'] as String;
+  Future<void> _cloneRepository(
+    BuildContext sheetContext,
+    Map<String, dynamic> repo,
+    AppTheme appTheme,
+    void Function(double progress) onProgress,
+  ) async {
+    final cloneUrl = repo['clone_url'] as String;
     final repoName = repo['name'] as String;
-    final progressController = StreamController<double>.broadcast();
-    
+    var repoUrl = cloneUrl;
+
     if (repo['private'] == true && _token != null) {
       repoUrl = repoUrl.replaceFirst('https://', 'https://$_token@');
     }
 
-    final navigator = Navigator.of(context, rootNavigator: true);
+    final navigator = Navigator.of(sheetContext, rootNavigator: true);
+    final messenger = ScaffoldMessenger.of(context);
+    final l10n = AppLocalizations.of(context)!;
+    final clone = GitClone(projectDir, repoUrl, onProgress, name: repoName);
 
-    final clone = GitClone(projectDir, repoUrl, progressController.add);
-    Route<dynamic>? cloningRoute;
-    showDialog(
-      context: context,
-      barrierDismissible: false,
-      builder: (dialogContext) {
-        cloningRoute = ModalRoute.of(dialogContext);
-        return PopScope(
-          canPop: false,
-          onPopInvokedWithResult: (didPop, _) {
-            if (!didPop) unawaited(clone.cancel());
-          },
-          child: AlertDialog(
-            backgroundColor: appTheme.isDark ? const Color(0xff2b2b2b) : Colors.white,
-            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-            content: StreamBuilder<double>(
-              stream: progressController.stream,
-              initialData: 0.0,
-              builder: (context, snapshot) {
-                return Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    const SizedBox(height: 8),
-                    FaIcon(
-                      FontAwesomeIcons.github,
-                      size: 48,
-                      color: appTheme.selectScreenCardTextColor,
-                    ),
-                    const SizedBox(height: 20),
-                    Text(
-                      'Cloning Repository',
-                      style: TextStyle(
-                        color: appTheme.selectScreenCardTextColor,
-                        fontSize: 18,
-                        fontWeight: FontWeight.bold,
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    Text(
-                      repoName,
-                      style: TextStyle(
-                        color: appTheme.selectScreenCardTextColor.withValues(alpha: 0.7),
-                        fontSize: 14,
-                      ),
-                    ),
-                    const SizedBox(height: 24),
-                    Container(
-                      width: 200,
-                      height: 8,
-                      decoration: BoxDecoration(
-                        color: appTheme.isDark
-                          ? Colors.white.withValues(alpha: 0.1)
-                          : Colors.black.withValues(alpha: 0.1),
-                        borderRadius: BorderRadius.circular(4),
-                      ),
-                      child: Align(
-                        alignment: Alignment.centerLeft,
-                        child: Container(
-                          width: 200 * snapshot.data!.clamp(0.0, 1.0),
-                          height: 8,
-                          decoration: BoxDecoration(
-                            color: const Color(0xff238636),
-                            borderRadius: BorderRadius.circular(4),
-                          ),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(height: 12),
-                    Text(
-                      '${(snapshot.data! * 100).toStringAsFixed(0)}%',
-                      style: TextStyle(
-                        color: appTheme.selectScreenCardTextColor.withValues(alpha: 0.6),
-                        fontSize: 13,
-                      ),
-                    ),
-                  ],
-                );
-              },
+    void showMessage(
+      String message, {
+      Color? backgroundColor,
+      SnackBarAction? action,
+    }) {
+      if (!messenger.mounted) return;
+      messenger.showSnackBar(
+        SnackBar(
+          content: Text(message),
+          backgroundColor: backgroundColor,
+          action: action,
+          duration: Duration(seconds: action == null ? 3 : 6),
+        ),
+      );
+    }
+
+    void openEditor(String path) {
+      if (!navigator.mounted) return;
+      unawaited(
+        navigator.push(
+          PageRouteBuilder(
+            pageBuilder: (context, animation, secondaryAnimation) => EditorPage(
+              rootDir: path,
+              isCloned: true,
+              languageDetails: null,
+              isProject: true,
             ),
+            transitionsBuilder: (context, animation, secondaryAnimation, child) {
+              return SizeTransition(sizeFactor: animation, child: child);
+            },
           ),
-        );
-      },
-    );
-
-    Future<void> closeCloningDialog() async {
-      if (cloningRoute == null && navigator.mounted) {
-        await WidgetsBinding.instance.endOfFrame;
-      }
-      if (navigator.mounted && cloningRoute?.isActive == true) {
-        navigator.removeRoute(cloningRoute!);
-      }
+        ),
+      );
     }
 
     try {
       final result = await clone.result;
-      await closeCloningDialog();
-      if (!context.mounted) return;
-      if (result == null) return;
+      if (result == null) {
+        if (sheetContext.mounted) {
+          final route = ModalRoute.of(sheetContext);
+          if (route?.isCurrent == true) Navigator.of(sheetContext).pop();
+        }
+        showMessage(l10n.cloneCancelled);
+        return;
+      }
 
+      final path = result.path;
       if (result.existing) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('Directory "$repoName" already exists'),
-            backgroundColor: Colors.orange,
-          ),
+        showMessage(
+          l10n.directoryAlreadyExists(repoName),
+          backgroundColor: Colors.orange,
         );
       }
-      await Future.delayed(Duration(milliseconds: result.existing ? 500 : 300));
-      if (!context.mounted) return;
-      await navigator.push(
-        PageRouteBuilder(
-          pageBuilder: (context, animation, secondaryAnimation) => EditorPage(
-            rootDir: result.path,
-            isCloned: true,
-            languageDetails: null,
-            isProject: true,
-          ),
-          transitionsBuilder: (context, animation, secondaryAnimation, child) {
-            return SizeTransition(sizeFactor: animation, child: child);
-          },
+
+      if (sheetContext.mounted) {
+        final route = ModalRoute.of(sheetContext);
+        if (route?.isCurrent == true) {
+          Navigator.of(sheetContext).pop();
+          openEditor(path);
+          return;
+        }
+      }
+      showMessage(
+        l10n.cloneCompleted(repoName),
+        action: SnackBarAction(
+          label: l10n.openAction,
+          onPressed: () => openEditor(path),
         ),
       );
     } catch (e) {
-      await closeCloningDialog();
-      if (!context.mounted) return;
-      _showErrorDialog(
-        context,
-        'Clone Failed',
-        e is PlatformException ? e.message ?? 'Clone failed' : 'Clone failed',
-        appTheme,
-      );
-    } finally {
-      await progressController.close();
+      final message = e is PlatformException
+          ? e.message ?? l10n.failedToCloneRepo
+          : l10n.failedToCloneRepo;
+      if (sheetContext.mounted) {
+        final route = ModalRoute.of(sheetContext);
+        if (route?.isCurrent == true) {
+          _showErrorDialog(sheetContext, 'Clone Failed', message, appTheme);
+          return;
+        }
+      }
+      showMessage(message, backgroundColor: Colors.red);
     }
   }
 
@@ -1176,32 +1135,13 @@ class _GithubPageState extends State<GithubPage> {
               ],
             ),
             
+            const CloneNotificationNotice(),
             const SizedBox(height: 24),
-            
-            SizedBox(
-              width: double.infinity,
-              height: 52,
-              child: ElevatedButton.icon(
-                onPressed: () {
-                  Navigator.pop(context);
-                  _cloneRepository(context, repo, appTheme);
-                },
-                icon: const Icon(Icons.download_rounded),
-                label: const Text(
-                  'Clone Repository',
-                  style: TextStyle(
-                    fontSize: 16,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: const Color(0xff238636),
-                  foregroundColor: Colors.white,
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(12),
-                  ),
-                ),
-              ),
+
+            _RepoCloneControls(
+              appTheme: appTheme,
+              onClone: (onProgress) =>
+                  _cloneRepository(context, repo, appTheme, onProgress),
             ),
             
             const SizedBox(height: 12),
@@ -1389,6 +1329,114 @@ class _GithubPageState extends State<GithubPage> {
           ),
         ),
       ],
+    );
+  }
+}
+
+/// Clone button for a repository details sheet. When this repository is the
+/// one currently being cloned it shows the live progress and a cancel action
+/// instead of a fresh clone button, even after reopening the sheet.
+class _RepoCloneControls extends StatelessWidget {
+  const _RepoCloneControls({
+    required this.appTheme,
+    required this.onClone,
+  });
+
+  final AppTheme appTheme;
+  final Future<void> Function(void Function(double progress) onProgress) onClone;
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context)!;
+    final cloneButtonStyle = ElevatedButton.styleFrom(
+      backgroundColor: const Color(0xff238636),
+      foregroundColor: Colors.white,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+      ),
+    );
+    return ValueListenableBuilder<GitClone?>(
+      valueListenable: GitClone.active,
+      builder: (context, active, _) {
+        if (active == null) {
+          return SizedBox(
+            width: double.infinity,
+            height: 52,
+            child: CloningButton(
+              idleChild: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: const [
+                  Icon(Icons.download_rounded),
+                  SizedBox(width: 10),
+                  Text(
+                    'Clone Repository',
+                    style: TextStyle(
+                      fontSize: 16,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ],
+              ),
+              onStart: onClone,
+              style: cloneButtonStyle,
+            ),
+          );
+        }
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: Text(
+                l10n.cloningRepositoryName(active.displayName),
+                style: TextStyle(
+                  color: appTheme.selectScreenCardTextColor,
+                  fontSize: 14,
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
+            ),
+            SizedBox(
+              width: double.infinity,
+              height: 52,
+              child: CloneProgressButton(
+                progress: active.progress,
+                style: cloneButtonStyle,
+              ),
+            ),
+            const SizedBox(height: 12),
+            SizedBox(
+              width: double.infinity,
+              height: 52,
+              child: OutlinedButton.icon(
+                onPressed: () {
+                  unawaited(active.cancel());
+                  Navigator.of(context).pop();
+                },
+                icon: const Icon(Icons.close_rounded, size: 18),
+                label: Text(
+                  l10n.cancel,
+                  style: const TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: appTheme.selectScreenCardTextColor,
+                  side: BorderSide(
+                    color: appTheme.selectScreenCardTextColor
+                        .withValues(alpha: 0.3),
+                  ),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        );
+      },
     );
   }
 }

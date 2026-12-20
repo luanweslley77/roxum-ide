@@ -426,4 +426,27 @@ class AppLocalizationsPt extends AppLocalizations {
   @override
   String get apiEndpointPlaceholder =>
       'https://api.example.com/v1/chat/completions';
+
+  @override
+  String cloningRepositoryName(String name) {
+    return 'Clonando $name';
+  }
+
+  @override
+  String get cloneNotificationsOff =>
+      'As notificações estão desativadas. O clone continua rodando no Roxum.';
+
+  @override
+  String get turnOnNotifications => 'Ativar';
+
+  @override
+  String get cloneCancelled => 'Clone cancelado';
+
+  @override
+  String cloneCompleted(String name) {
+    return 'Repositório clonado: $name';
+  }
+
+  @override
+  String get openAction => 'Abrir';
 }

@@ -201,5 +201,11 @@
     }
   },
   "modelNameAsPerProviderApi": "按提供方 API 的模型名称",
-  "apiEndpointPlaceholder": "https://api.example.com/v1/chat/completions"
+  "apiEndpointPlaceholder": "https://api.example.com/v1/chat/completions",
+  "cloningRepositoryName": "正在克隆 {name}",
+  "cloneNotificationsOff": "通知已关闭。克隆仍在 Roxum 中继续运行。",
+  "turnOnNotifications": "开启",
+  "cloneCancelled": "克隆已取消",
+  "cloneCompleted": "仓库已克隆：{name}",
+  "openAction": "打开"
 }

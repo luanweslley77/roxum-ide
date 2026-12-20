@@ -201,5 +201,25 @@
     }
   },
   "modelNameAsPerProviderApi": "model name as per the provider's api",
-  "apiEndpointPlaceholder": "https://api.example.com/v1/chat/completions"
+  "apiEndpointPlaceholder": "https://api.example.com/v1/chat/completions",
+  "cloningRepositoryName": "Cloning {name}",
+  "@cloningRepositoryName": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "cloneNotificationsOff": "Notifications are off. The clone keeps running in Roxum.",
+  "turnOnNotifications": "Turn on",
+  "cloneCancelled": "Clone cancelled",
+  "cloneCompleted": "Repository cloned: {name}",
+  "@cloneCompleted": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "openAction": "Open"
 }
