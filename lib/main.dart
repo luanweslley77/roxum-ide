@@ -5,17 +5,25 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:roxum/l10n/app_localizations.dart';
+import 'package:roxum/utils/constants.dart';
 import 'bloc/repo_bloc/repo_bloc.dart';
 import 'bloc/ui_bloc/ui_bloc.dart';
 import 'ui/pages/start_screen.dart';
 import 'ui/widgets/system_edge_gesture_guard.dart';
+import 'utils/path_access.dart';
 import 'utils/functions.dart';
+import 'utils/git_clone.dart';
 import 'utils/themes.dart';
 import 'terminal/terminal.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await migrateSharedStorageRoots();
+  if (defaultTargetPlatform == TargetPlatform.android) {
+    PathAccess.registerHiddenSegment(cloneStagingDirectoryName);
+    await PathAccess.watchVisibility();
+    unawaited(GitClone.discardAbandoned(projectDir));
+  }
   final recent = await getRecent();
   final appTheme = await getAppTheme();
   final codeForgeConfig = await getCodeForgeConfig();
@@ -56,14 +64,31 @@ class MainApp extends StatefulWidget {
   State<MainApp> createState() => _MainAppState();
 }
 
-class _MainAppState extends State<MainApp> {
+class _MainAppState extends State<MainApp> with WidgetsBindingObserver {
   static const MethodChannel _systemUiChannel =
       MethodChannel('roxum/system_ui');
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     unawaited(_configureSystemUi());
+    unawaited(GitClone.refreshNotificationsEnabled());
+    unawaited(GitClone.syncActive());
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      unawaited(GitClone.refreshNotificationsEnabled());
+      unawaited(GitClone.syncActive());
+    }
   }
 
   Future<void> _configureSystemUi() async {

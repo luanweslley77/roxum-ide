@@ -856,6 +856,42 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'https://api.example.com/v1/chat/completions'**
   String get apiEndpointPlaceholder;
+
+  /// No description provided for @cloningRepositoryName.
+  ///
+  /// In en, this message translates to:
+  /// **'Cloning {name}'**
+  String cloningRepositoryName(String name);
+
+  /// No description provided for @cloneNotificationsOff.
+  ///
+  /// In en, this message translates to:
+  /// **'Notifications are off. The clone keeps running in Roxum.'**
+  String get cloneNotificationsOff;
+
+  /// No description provided for @turnOnNotifications.
+  ///
+  /// In en, this message translates to:
+  /// **'Turn on'**
+  String get turnOnNotifications;
+
+  /// No description provided for @cloneCancelled.
+  ///
+  /// In en, this message translates to:
+  /// **'Clone cancelled'**
+  String get cloneCancelled;
+
+  /// No description provided for @cloneCompleted.
+  ///
+  /// In en, this message translates to:
+  /// **'Repository cloned: {name}'**
+  String cloneCompleted(String name);
+
+  /// No description provided for @openAction.
+  ///
+  /// In en, this message translates to:
+  /// **'Open'**
+  String get openAction;
 }
 
 class _AppLocalizationsDelegate
