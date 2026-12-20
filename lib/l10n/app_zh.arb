@@ -208,8 +208,6 @@
   "cloneCancelled": "克隆已取消",
   "cloneCompleted": "仓库已克隆：{name}",
   "importingFolder": "正在导入文件夹...",
-  "importingFolderPercent": "正在导入文件夹... {percent}%",
-  "preparingFolderItems": "正在准备文件夹... {count} 项",
   "importingFolderBytes": "正在导入文件夹... {size} · {items} 项",
   "folderImportCancelled": "文件夹导入已取消",
   "folderImported": "文件夹已导入",

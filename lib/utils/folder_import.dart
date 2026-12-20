@@ -11,25 +11,17 @@ const String folderImportStagingPrefix = '.roxum-import-tmp-';
 class FolderImportProgress {
   const FolderImportProgress({
     required this.name,
-    required this.progress,
     this.items = 0,
     this.copiedBytes = 0,
-    this.copying = false,
   });
 
   final String name;
 
-  /// Fraction in `0..1`, or null while the total size is still unknown.
-  final double? progress;
-
-  /// Entries discovered while preparing, or processed while copying.
+  /// Entries processed so far.
   final int items;
 
-  /// Bytes copied so far, used when the provider has no known total.
+  /// Bytes copied so far.
   final int copiedBytes;
-
-  /// True during a one-pass copy whose total size is unknown.
-  final bool copying;
 }
 
 String formatShortBytes(int bytes) {
@@ -72,15 +64,10 @@ class FolderImport {
     final state = event['state'];
     if (state == 'running') {
       final copied = (event['copied'] as num?)?.toInt() ?? 0;
-      final total = (event['total'] as num?)?.toInt() ?? 0;
       active.value = FolderImportProgress(
         name: (event['name'] as String?) ?? '',
-        progress: total > 0
-            ? (copied / total).clamp(0.0, 1.0).toDouble()
-            : null,
         items: (event['items'] as num?)?.toInt() ?? 0,
         copiedBytes: copied,
-        copying: total < 0,
       );
     } else if (state == 'done') {
       active.value = null;

@@ -434,16 +434,6 @@ class AppLocalizationsZh extends AppLocalizations {
   String get importingFolder => '正在导入文件夹...';
 
   @override
-  String importingFolderPercent(int percent) {
-    return '正在导入文件夹... $percent%';
-  }
-
-  @override
-  String preparingFolderItems(int count) {
-    return '正在准备文件夹... $count 项';
-  }
-
-  @override
   String importingFolderBytes(String size, int items) {
     return '正在导入文件夹... $size · $items 项';
   }

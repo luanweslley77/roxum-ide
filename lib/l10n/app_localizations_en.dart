@@ -449,16 +449,6 @@ class AppLocalizationsEn extends AppLocalizations {
   String get importingFolder => 'Importing folder...';
 
   @override
-  String importingFolderPercent(int percent) {
-    return 'Importing folder... $percent%';
-  }
-
-  @override
-  String preparingFolderItems(int count) {
-    return 'Preparing folder... $count items';
-  }
-
-  @override
   String importingFolderBytes(String size, int items) {
     return 'Importing folder... $size · $items items';
   }

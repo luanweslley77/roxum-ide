@@ -222,22 +222,6 @@
     }
   },
   "importingFolder": "Importing folder...",
-  "importingFolderPercent": "Importing folder... {percent}%",
-  "@importingFolderPercent": {
-    "placeholders": {
-      "percent": {
-        "type": "int"
-      }
-    }
-  },
-  "preparingFolderItems": "Preparing folder... {count} items",
-  "@preparingFolderItems": {
-    "placeholders": {
-      "count": {
-        "type": "int"
-      }
-    }
-  },
   "importingFolderBytes": "Importing folder... {size} · {items} items",
   "@importingFolderBytes": {
     "placeholders": {

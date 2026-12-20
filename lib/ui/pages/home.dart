@@ -302,31 +302,25 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
             isDark,
           );
         }
-        final percent = activeImport.progress == null
-            ? null
-            : (activeImport.progress! * 100).round().clamp(0, 100).toInt();
+        final hasProgress =
+            activeImport.copiedBytes > 0 || activeImport.items > 0;
         return Padding(
           padding: const EdgeInsets.only(left: 15),
           child: ListTile(
-            leading: SizedBox(
+            leading: const SizedBox(
               width: 24,
               height: 24,
               child: CircularProgressIndicator(
-                value: activeImport.progress,
                 strokeWidth: 2.5,
                 color: iconColor,
               ),
             ),
             title: Text(
-              percent != null
-                  ? l10n.importingFolderPercent(percent)
-                  : activeImport.copying
+              hasProgress
                   ? l10n.importingFolderBytes(
                       formatShortBytes(activeImport.copiedBytes),
                       activeImport.items,
                     )
-                  : activeImport.items > 0
-                  ? l10n.preparingFolderItems(activeImport.items)
                   : l10n.importingFolder,
               style: TextStyle(
                 color: titleColor,

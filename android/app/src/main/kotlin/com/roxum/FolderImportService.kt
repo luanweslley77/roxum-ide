@@ -16,7 +16,6 @@ import android.os.Looper
 import android.os.PowerManager
 import android.text.format.Formatter
 import android.util.Log
-import kotlin.math.roundToInt
 
 /**
  * Imports a SAF folder into shared Projects while the app is backgrounded or
@@ -43,17 +42,16 @@ class FolderImportService : Service() {
 
         private val main = Handler(Looper.getMainLooper())
         private var active: ImportRequest? = null
-        private var activeProgress: Triple<Long, Long, Long>? = null
+        private var activeProgress: Pair<Long, Long>? = null
 
         /** Current import state for a Flutter listener that attaches mid-run. */
         internal fun activeSnapshot(): Map<String, Any?>? {
             val request = active ?: return null
-            val (copied, total, items) = activeProgress ?: Triple(0L, 0L, 0L)
+            val (copied, items) = activeProgress ?: (0L to 0L)
             return mapOf(
                 "state" to "running",
                 "name" to request.displayName,
                 "copied" to copied,
-                "total" to total,
                 "items" to items,
             )
         }
@@ -67,7 +65,7 @@ class FolderImportService : Service() {
         internal fun start(
             context: Context,
             treeUri: Uri,
-            onProgress: (String, Long, Long, Long) -> Unit,
+            onProgress: (String, Long, Long) -> Unit,
             onResult: (ImportResult) -> Unit,
         ): String? {
             if (active != null) return "Another folder import is already running"
@@ -159,12 +157,12 @@ class FolderImportService : Service() {
         if (request == null) {
             // startForegroundService requires promotion even for an
             // abandoned start, then the service can stop immediately.
-            promoteToForeground(buildNotification("", null))
+            promoteToForeground(buildNotification("", 0L, 0L))
             stopSelfResult(startId)
             return START_NOT_STICKY
         }
         session = request
-        if (!promoteToForeground(buildNotification(request.displayName, null))) {
+        if (!promoteToForeground(buildNotification(request.displayName, 0L, 0L))) {
             finish(request, ImportResult.Failed("The background service could not reach the foreground"))
             stopSelfResult(startId)
             return START_NOT_STICKY
@@ -195,10 +193,10 @@ class FolderImportService : Service() {
         request.watchdog = watchdog
         main.postDelayed(watchdog, MAX_IMPORT_MS)
 
-        request.reportProgress = { copied, total, items ->
+        request.reportProgress = { copied, items ->
             main.post {
                 if (active === request && !request.cancelled) {
-                    onProgress(request, copied, total, items)
+                    onProgress(request, copied, items)
                 }
             }
         }
@@ -264,35 +262,19 @@ class FolderImportService : Service() {
         super.onDestroy()
     }
 
-    private fun onProgress(
-        request: ImportRequest,
-        copied: Long,
-        total: Long,
-        items: Long,
-    ) {
+    private fun onProgress(request: ImportRequest, copied: Long, items: Long) {
         wakeLock?.acquire(WAKE_LOCK_TIMEOUT_MS)
-        activeProgress = Triple(copied, total, items)
+        activeProgress = copied to items
         try {
-            request.onProgress(request.displayName, copied, total, items)
+            request.onProgress(request.displayName, copied, items)
         } catch (e: Throwable) {
             Log.w(TAG, "Folder import progress callback failed", e)
-        }
-        val progress = if (total > 0) {
-            (copied.coerceIn(0L, total).toDouble() / total)
-        } else {
-            null
         }
         try {
             val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             manager.notify(
                 NOTIFICATION_ID,
-                buildNotification(
-                    name = request.displayName,
-                    progress = progress,
-                    items = items,
-                    copied = copied,
-                    copying = total < 0L,
-                ),
+                buildNotification(request.displayName, copied, items),
             )
         } catch (e: RuntimeException) {
             Log.w(TAG, "Could not update folder import notification", e)
@@ -324,26 +306,19 @@ class FolderImportService : Service() {
 
     private fun buildNotification(
         name: String,
-        progress: Double?,
-        items: Long = 0L,
-        copied: Long = 0L,
-        copying: Boolean = false,
+        copied: Long,
+        items: Long,
     ): Notification {
-        val percent = progress?.let { (it * 100).roundToInt().coerceIn(0, 100) }
         val displayName = name.ifBlank { getString(R.string.folder_import_notification_preparing) }
-        val content = when {
-            percent != null ->
-                getString(R.string.folder_import_notification_progress, displayName, percent)
-            copying ->
-                getString(
-                    R.string.folder_import_notification_copying_progress,
-                    displayName,
-                    Formatter.formatShortFileSize(this, copied),
-                    items,
-                )
-            items > 0L ->
-                getString(R.string.folder_import_notification_preparing_progress, displayName, items)
-            else -> displayName
+        val content = if (copied > 0L || items > 0L) {
+            getString(
+                R.string.folder_import_notification_copying_progress,
+                displayName,
+                Formatter.formatShortFileSize(this, copied),
+                items,
+            )
+        } else {
+            displayName
         }
         val builder = Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_background_progress_notification)
@@ -364,11 +339,7 @@ class FolderImportService : Service() {
             // folder import would finish before the user ever sees it.
             builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
         }
-        if (percent != null) {
-            builder.setProgress(100, percent, false)
-        } else {
-            builder.setProgress(0, 0, true)
-        }
+        builder.setProgress(0, 0, true)
         return builder.build()
     }
 

@@ -451,16 +451,6 @@ class AppLocalizationsPt extends AppLocalizations {
   String get importingFolder => 'Importando pasta...';
 
   @override
-  String importingFolderPercent(int percent) {
-    return 'Importando pasta... $percent%';
-  }
-
-  @override
-  String preparingFolderItems(int count) {
-    return 'Preparando pasta... $count itens';
-  }
-
-  @override
   String importingFolderBytes(String size, int items) {
     return 'Importando pasta... $size · $items itens';
   }

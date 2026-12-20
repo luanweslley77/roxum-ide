@@ -208,8 +208,6 @@
   "cloneCancelled": "Clone cancelado",
   "cloneCompleted": "Repositório clonado: {name}",
   "importingFolder": "Importando pasta...",
-  "importingFolderPercent": "Importando pasta... {percent}%",
-  "preparingFolderItems": "Preparando pasta... {count} itens",
   "importingFolderBytes": "Importando pasta... {size} · {items} itens",
   "folderImportCancelled": "Importação de pasta cancelada",
   "folderImported": "Pasta importada",

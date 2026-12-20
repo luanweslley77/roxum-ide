@@ -30,7 +30,7 @@ internal sealed interface ImportResult {
  */
 internal class ImportRequest(
     val treeUri: Uri,
-    val onProgress: (String, Long, Long, Long) -> Unit,
+    val onProgress: (String, Long, Long) -> Unit,
     val onResult: (ImportResult) -> Unit,
 ) {
     private val state = Any()
@@ -54,7 +54,7 @@ internal class ImportRequest(
     var watchdog: Runnable? = null
     var abortTimeout: Runnable? = null
     var stopService: (() -> Unit)? = null
-    var reportProgress: ((Long, Long, Long) -> Unit)? = null
+    var reportProgress: ((Long, Long) -> Unit)? = null
 
     /** Marks the import cancelled and unblocks a read or write already in flight. */
     fun cancel() {
@@ -104,10 +104,10 @@ internal class ImportRequest(
         }
     }
 
-    fun emitProgress(copied: Long, total: Long, items: Long = 0L) {
+    fun emitProgress(copied: Long, items: Long) {
         if (cancelled) return
         try {
-            reportProgress?.invoke(copied, total, items)
+            reportProgress?.invoke(copied, items)
         } catch (_: Throwable) {
         }
     }
@@ -120,15 +120,11 @@ internal object FolderImporter {
     private const val SOURCE_METADATA = ".roxum_source.json"
     private const val BUFFER_SIZE = 256 * 1024
     private const val PROGRESS_INTERVAL_MS = 500L
-    private const val SCAN_BUDGET_MS = 5_000L
-
-    private class ScanBudgetExceeded : Exception()
 
     private val CHILD_COLUMNS = arrayOf(
         DocumentsContract.Document.COLUMN_DOCUMENT_ID,
         DocumentsContract.Document.COLUMN_DISPLAY_NAME,
         DocumentsContract.Document.COLUMN_MIME_TYPE,
-        DocumentsContract.Document.COLUMN_SIZE,
     )
 
     private class SafEntry(
@@ -137,60 +133,15 @@ internal object FolderImporter {
         val isDirectory: Boolean,
     )
 
-    private class SafNode(
-        val id: String,
-        val name: String,
-        val isDirectory: Boolean,
-        val children: List<SafNode> = emptyList(),
-    )
-
-    private class ScanState(private val request: ImportRequest) {
-        private val deadline = System.nanoTime() + SCAN_BUDGET_MS * 1_000_000L
-        var items = 0L
-            private set
-        var files = 0L
-            private set
-        var bytes = 0L
-            private set
-        private var lastAt = 0L
-
-        fun checkBudget() {
-            if (System.nanoTime() > deadline) throw ScanBudgetExceeded()
-        }
-
-        fun itemSeen() {
-            checkBudget()
-            items += 1
-            val now = System.nanoTime() / 1_000_000L
-            if (lastAt == 0L || now - lastAt >= PROGRESS_INTERVAL_MS) {
-                lastAt = now
-                emit()
-            }
-        }
-
-        fun fileSeen(size: Long) {
-            files += 1
-            if (Long.MAX_VALUE - bytes < size) {
-                bytes = Long.MAX_VALUE
-            } else {
-                bytes += size
-            }
-        }
-
-        fun emit() {
-            request.emitProgress(0L, 0L, items)
-        }
-    }
-
     /**
      * Copies the SAF tree into a sibling staging directory and publishes it
      * with a rename only after every file and its metadata are complete. A
      * failed or cancelled import removes its staging tree instead of leaving a
      * half-copied project under Projects.
      *
-     * Directory listings are one provider query per directory via
-     * [DocumentsContract] and carry name/type/size together. DocumentFile's
-     * per-entry property queries are disastrous on remote providers.
+     * The copy is a single streaming pass: there is no upfront recursive size
+     * scan, which can take hours on remote providers. Progress therefore
+     * reports copied bytes and processed items instead of a percentage.
      */
     fun run(context: Context, request: ImportRequest): ImportResult {
         val resolver = context.contentResolver
@@ -226,28 +177,11 @@ internal object FolderImporter {
                 if (!staging.mkdirs()) {
                     throw IOException("Could not create a temporary folder")
                 }
-                request.emitProgress(0L, 0L, 0L)
-                val scan = ScanState(request)
-                // A bounded metadata pass gives an exact percentage for local
-                // providers. Remote providers (SFTP, cloud) can take far too
-                // long to enumerate; fall back to copying immediately with
-                // live byte/item counters instead of stalling before any copy.
-                val tree = try {
-                    scanDirectory(resolver, request.treeUri, rootEntry, request, scan)
-                } catch (_: ScanBudgetExceeded) {
-                    null
-                }
+                val progress = ImportProgress(request)
+                progress.begin()
+                copyDirectory(resolver, request.treeUri, rootEntry, staging, request, progress)
                 if (request.cancelled) throw ImportCancelled()
-                val progress: ImportProgress?
-                if (tree != null) {
-                    progress = ImportProgress(request, scan.bytes, scan.files)
-                    progress.begin()
-                    copyTree(resolver, request.treeUri, tree, staging, request, ImportCopy(progress))
-                } else {
-                    progress = null
-                    copyStreaming(resolver, request.treeUri, rootEntry, staging, request)
-                }
-                if (request.cancelled) throw ImportCancelled()
+                progress.finish()
                 writeSourceMetadata(
                     File(staging, SOURCE_METADATA),
                     request.treeUri.toString(),
@@ -263,7 +197,6 @@ internal object FolderImporter {
                         throw IOException("Could not move the imported folder into place")
                     }
                 }
-                progress?.finish()
                 ImportResult.Imported(target.absolutePath)
             } catch (_: ImportCancelled) {
                 ImportResult.Cancelled
@@ -322,184 +255,13 @@ internal object FolderImporter {
         }
     }
 
-    private fun scanDirectory(
-        resolver: ContentResolver,
-        treeUri: Uri,
-        entry: SafEntry,
-        request: ImportRequest,
-        scan: ScanState,
-    ): SafNode {
-        if (request.cancelled) throw ImportCancelled()
-        scan.checkBudget()
-        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, entry.id)
-        val cursor = resolver.query(childrenUri, CHILD_COLUMNS, null, null, null)
-            ?: throw IOException("Could not read folder ${entry.name.orEmpty()}")
-        val children = ArrayList<SafNode>()
-        cursor.use {
-            val idIndex = it.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
-            val nameIndex = it.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
-            val mimeIndex = it.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
-            val sizeIndex = it.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
-            if (idIndex < 0) {
-                throw IOException("Storage provider returned no document ids")
-            }
-            while (it.moveToNext()) {
-                if (request.cancelled) throw ImportCancelled()
-                scan.checkBudget()
-                val rawId = if (!it.isNull(idIndex)) it.getString(idIndex) else null
-                val id = rawId
-                    ?: throw IOException("Storage provider returned an invalid file")
-                val rawName = if (nameIndex >= 0 && !it.isNull(nameIndex)) {
-                    it.getString(nameIndex)
-                } else {
-                    null
-                }
-                val name = FolderImportNames.entryName(rawName)
-                    ?: throw IOException("The source folder contains an invalid file name")
-                val mime = if (mimeIndex >= 0 && !it.isNull(mimeIndex)) {
-                    it.getString(mimeIndex)
-                } else {
-                    null
-                }
-                val isDirectory = mime == DocumentsContract.Document.MIME_TYPE_DIR
-                scan.itemSeen()
-                if (isDirectory) {
-                    val child = scanDirectory(
-                        resolver,
-                        treeUri,
-                        SafEntry(id, name, isDirectory = true),
-                        request,
-                        scan,
-                    )
-                    children += child
-                } else {
-                    val size = if (sizeIndex >= 0 && !it.isNull(sizeIndex)) {
-                        it.getLong(sizeIndex).coerceAtLeast(0L)
-                    } else {
-                        0L
-                    }
-                    scan.fileSeen(size)
-                    children += SafNode(id, name, isDirectory = false)
-                }
-            }
-        }
-        return SafNode(entry.id, entry.name.orEmpty(), isDirectory = true, children = children)
-    }
-
-    private fun copyTree(
-        resolver: ContentResolver,
-        treeUri: Uri,
-        node: SafNode,
-        dest: File,
-        request: ImportRequest,
-        copied: ImportCopy,
-    ) {
-        if (request.cancelled) throw ImportCancelled()
-        if (node.isDirectory) {
-            if (!dest.exists() && !dest.mkdirs()) {
-                throw IOException("Could not create folder ${dest.name}")
-            }
-            for (child in node.children) {
-                if (request.cancelled) throw ImportCancelled()
-                copyTree(resolver, treeUri, child, File(dest, child.name), request, copied)
-            }
-            return
-        }
-        val parent = dest.parentFile
-        if (parent != null && !parent.exists() && !parent.mkdirs()) {
-            throw IOException("Could not create folder ${parent.name}")
-        }
-        val documentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, node.id)
-        val input = resolver.openInputStream(documentUri)
-            ?: throw IOException("Could not open ${node.name} for reading")
-        request.track(input)
-        try {
-            val output = FileOutputStream(dest)
-            request.track(output)
-            try {
-                val buffer = ByteArray(BUFFER_SIZE)
-                while (true) {
-                    if (request.cancelled) throw ImportCancelled()
-                    val read = input.read(buffer)
-                    if (read < 0) break
-                    if (request.cancelled) throw ImportCancelled()
-                    output.write(buffer, 0, read)
-                    copied.add(read)
-                }
-                if (request.cancelled) throw ImportCancelled()
-                output.flush()
-            } finally {
-                request.untrack(output)
-                try {
-                    output.close()
-                } catch (_: IOException) {
-                }
-            }
-        } finally {
-            request.untrack(input)
-            try {
-                input.close()
-            } catch (_: IOException) {
-            }
-        }
-        copied.fileDone()
-    }
-
-    private class StreamingProgress(private val request: ImportRequest) {
-        private var bytes = 0L
-        private var items = 0L
-        private var lastAt = 0L
-
-        fun begin() {
-            lastAt = System.nanoTime() / 1_000_000L
-            request.emitProgress(0L, UNKNOWN_TOTAL, 0L)
-        }
-
-        fun addBytes(count: Int) {
-            bytes += count
-            maybeEmit()
-        }
-
-        fun itemDone() {
-            items += 1
-            maybeEmit()
-        }
-
-        fun finish() {
-            request.emitProgress(bytes, UNKNOWN_TOTAL, items)
-        }
-
-        private fun maybeEmit() {
-            val now = System.nanoTime() / 1_000_000L
-            if (now - lastAt < PROGRESS_INTERVAL_MS) return
-            lastAt = now
-            request.emitProgress(bytes, UNKNOWN_TOTAL, items)
-        }
-    }
-
-    private const val UNKNOWN_TOTAL = -1L
-
-    /** Walks the provider and copies in one pass when a size scan is too slow. */
-    private fun copyStreaming(
-        resolver: ContentResolver,
-        treeUri: Uri,
-        root: SafEntry,
-        staging: File,
-        request: ImportRequest,
-    ) {
-        val progress = StreamingProgress(request)
-        progress.begin()
-        copyStreamingDirectory(resolver, treeUri, root, staging, request, progress)
-        progress.finish()
-    }
-
-    private fun copyStreamingDirectory(
+    private fun copyDirectory(
         resolver: ContentResolver,
         treeUri: Uri,
         entry: SafEntry,
         destDir: File,
         request: ImportRequest,
-        progress: StreamingProgress,
+        progress: ImportProgress,
     ) {
         if (request.cancelled) throw ImportCancelled()
         if (!destDir.exists() && !destDir.mkdirs()) {
@@ -535,7 +297,7 @@ internal object FolderImporter {
                 val isDirectory = mime == DocumentsContract.Document.MIME_TYPE_DIR
                 val childDest = File(destDir, name)
                 if (isDirectory) {
-                    copyStreamingDirectory(
+                    copyDirectory(
                         resolver,
                         treeUri,
                         SafEntry(id, name, isDirectory = true),
@@ -545,21 +307,21 @@ internal object FolderImporter {
                     )
                     progress.itemDone()
                 } else {
-                    copyStreamingFile(resolver, treeUri, id, name, childDest, request, progress)
+                    copyFile(resolver, treeUri, id, name, childDest, request, progress)
                     progress.itemDone()
                 }
             }
         }
     }
 
-    private fun copyStreamingFile(
+    private fun copyFile(
         resolver: ContentResolver,
         treeUri: Uri,
         id: String,
         name: String,
         dest: File,
         request: ImportRequest,
-        progress: StreamingProgress,
+        progress: ImportProgress,
     ) {
         if (request.cancelled) throw ImportCancelled()
         dest.parentFile?.let { parent ->
@@ -602,55 +364,35 @@ internal object FolderImporter {
         }
     }
 
-    private class ImportCopy(private val progress: ImportProgress) {
-        fun add(count: Int) = progress.advanceBytes(count)
-
-        fun fileDone() = progress.completeFile()
-    }
-
-    private class ImportProgress(
-        private val request: ImportRequest,
-        private val totalBytes: Long,
-        private val totalFiles: Long,
-    ) {
-        private val useBytes = totalBytes > 0L
-        private val total = if (useBytes) totalBytes else totalFiles
-        private var copied = 0L
-        private var lastPercent = -1
+    private class ImportProgress(private val request: ImportRequest) {
+        private var bytes = 0L
+        private var items = 0L
         private var lastAt = 0L
 
-        fun begin() = emit(0L, force = true)
-
-        fun advanceBytes(count: Int) {
-            if (!useBytes) return
-            copied += count
-            emit(copied, force = false)
+        fun begin() {
+            lastAt = System.nanoTime() / 1_000_000L
+            request.emitProgress(0L, 0L)
         }
 
-        fun completeFile() {
-            if (useBytes || totalFiles <= 0L) return
-            copied += 1
-            emit(copied, force = false)
+        fun addBytes(count: Int) {
+            bytes += count
+            maybeEmit()
         }
 
-        fun finish() = emit(total, force = true)
+        fun itemDone() {
+            items += 1
+            maybeEmit()
+        }
 
-        private fun emit(value: Long, force: Boolean) {
-            if (request.cancelled) return
-            val percent = if (total > 0L) {
-                ((value.coerceAtMost(total) * 100) / total).toInt()
-            } else {
-                -1
-            }
+        fun finish() {
+            request.emitProgress(bytes, items)
+        }
+
+        private fun maybeEmit() {
             val now = System.nanoTime() / 1_000_000L
-            if (!force && lastAt != 0L &&
-                (percent == lastPercent || now - lastAt < PROGRESS_INTERVAL_MS)
-            ) {
-                return
-            }
-            lastPercent = percent
+            if (now - lastAt < PROGRESS_INTERVAL_MS) return
             lastAt = now
-            request.emitProgress(value, total, 0L)
+            request.emitProgress(bytes, items)
         }
     }
 
