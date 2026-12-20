@@ -3,12 +3,9 @@ package com.roxum
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
-import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
-import android.content.pm.ServiceInfo
-import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
@@ -27,6 +24,7 @@ class GitCloneService : Service() {
         private const val ACTION_CANCEL = "com.roxum.action.CANCEL_CLONE"
         private const val ACTION_REFRESH = "com.roxum.action.REFRESH_CLONE_NOTIFICATION"
         private const val DEFAULT_REPOSITORY = "repository"
+        private const val START_TIMEOUT_MS = 10_000L
         private const val WAKE_LOCK_TIMEOUT_MS = 7 * 60 * 60 * 1000L
         // Roxum's per-clone limit, including time with the UI visible.
         // Android's shared background budget is handled separately by onTimeout.
@@ -38,8 +36,8 @@ class GitCloneService : Service() {
 
         // Channel entry points and service lifecycle callbacks run on the main thread.
         private var active: GitClone? = null
-        @Volatile
         private var activePercent: Int? = null
+        private var startTimeout: Runnable? = null
         internal var progressSink: ((String, Double) -> Unit)? = null
 
         /** Info for a Flutter engine that reattaches after the app task was removed. */
@@ -62,17 +60,17 @@ class GitCloneService : Service() {
                 return
             }
             active = clone
+            val timeout = Runnable {
+                if (active === clone && !clone.started) {
+                    finish(clone, CloneResult.Failed(UNAVAILABLE))
+                }
+            }
+            startTimeout = timeout
             try {
                 context.startForegroundService(
                     Intent(context, GitCloneService::class.java).putExtra(EXTRA_ID, clone.id),
                 )
-                val id = clone.id
-                main.postDelayed({
-                    val pending = active
-                    if (pending?.id == id && !pending.started) {
-                        finish(pending, CloneResult.Failed(UNAVAILABLE))
-                    }
-                }, 10_000L)
+                main.postDelayed(timeout, START_TIMEOUT_MS)
             } catch (_: RuntimeException) {
                 finish(clone, CloneResult.Failed(UNAVAILABLE))
             }
@@ -80,9 +78,18 @@ class GitCloneService : Service() {
 
         internal fun cancel(id: String): Boolean {
             val clone = active?.takeIf { it.id == id } ?: return false
+            return cancelClone(clone)
+        }
+
+        private fun cancelClone(clone: GitClone): Boolean {
             if (!clone.cancel(CloneResult.Cancelled)) return false
             if (!clone.started) finish(clone, CloneResult.Cancelled)
             return true
+        }
+
+        private fun clearStartTimeout() {
+            startTimeout?.let(main::removeCallbacks)
+            startTimeout = null
         }
 
         internal fun refreshNotification(context: Context) {
@@ -98,6 +105,7 @@ class GitCloneService : Service() {
 
         private fun finish(clone: GitClone, result: CloneResult) {
             if (active !== clone) return
+            clearStartTimeout()
             activePercent = null
             deliverProgress(clone.id, -1.0)
             active = null
@@ -131,7 +139,8 @@ class GitCloneService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_CANCEL) {
-            if (!cancelCurrent()) stopSelfResult(startId)
+            val current = session ?: active
+            if (current == null || !cancelClone(current)) stopSelfResult(startId)
             return START_NOT_STICKY
         }
         if (intent?.action == ACTION_REFRESH) {
@@ -147,7 +156,14 @@ class GitCloneService : Service() {
         try {
             createNotificationChannel()
             // Even an intent for an already cancelled start needs foreground promotion.
-            if (session == null && !promoteToForeground(buildNotification(clone?.repository))) {
+            if (session == null &&
+                !ForegroundServiceSupport.promoteToForeground(
+                    this,
+                    NOTIFICATION_ID,
+                    buildNotification(clone?.repository),
+                    TAG,
+                )
+            ) {
                 if (clone != null) finish(clone, CloneResult.Failed(UNAVAILABLE))
                 stopSelfResult(startId)
                 return START_NOT_STICKY
@@ -157,7 +173,14 @@ class GitCloneService : Service() {
                 return START_NOT_STICKY
             }
             if (clone.started) return START_NOT_STICKY
-            acquireWakeLock()
+            clearStartTimeout()
+            if (wakeLock?.isHeld != true) {
+                wakeLock = ForegroundServiceSupport.acquireWakeLock(
+                    this,
+                    "Roxum::GitClone",
+                    WAKE_LOCK_TIMEOUT_MS,
+                )
+            }
             session = clone
             lastNotifiedPercent = -1
             lastNotificationAt = 0L
@@ -179,6 +202,7 @@ class GitCloneService : Service() {
                             deliverProgress(clone.id, 1.0)
                         }
                         session = null
+                        releaseWakeLock()
                         stopSelf()
                     }
                     finish(clone, result)
@@ -188,6 +212,7 @@ class GitCloneService : Service() {
         } catch (_: RuntimeException) {
             main.removeCallbacks(timeLimit)
             session = null
+            releaseWakeLock()
             if (clone != null) finish(clone, CloneResult.Failed(UNAVAILABLE))
             stopSelfResult(startId)
         }
@@ -203,10 +228,10 @@ class GitCloneService : Service() {
         main.removeCallbacks(timeLimit)
         session?.cancel(CloneResult.Failed(INTERRUPTED))
         session = null
-        wakeLock?.takeIf { it.isHeld }?.release()
-        wakeLock = null
+        releaseWakeLock()
         super.onDestroy()
     }
+
     private fun onProgress(value: Double) {
         // Renew while the clone is alive: the fixed timeout is only a backstop
         // for a clone that was abandoned.
@@ -237,40 +262,6 @@ class GitCloneService : Service() {
         }
     }
 
-    private fun promoteToForeground(notification: Notification): Boolean = try {
-        // The 3-arg overload exists from API 29; minSdk is 26, and the missing
-        // method would be a NoSuchMethodError (an Error, not a RuntimeException,
-        // so it would crash instead of being reported as a failed promotion).
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
-        }
-        true
-    } catch (e: RuntimeException) {
-        Log.e(TAG, "Could not start foreground service", e)
-        false
-    }
-
-    private fun cancelCurrent(): Boolean {
-        val clone = session ?: active ?: return false
-        if (clone.cancel(CloneResult.Cancelled) && !clone.started) {
-            finish(clone, CloneResult.Cancelled)
-        }
-        return true
-    }
-
-    private fun cancelCloneIntent(): PendingIntent = PendingIntent.getService(
-        this,
-        1,
-        Intent(this, GitCloneService::class.java).setAction(ACTION_CANCEL),
-        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-    )
-
     private fun buildNotification(repository: String?, percent: Int? = null): Notification {
         val name = repository ?: DEFAULT_REPOSITORY
         val builder = Notification.Builder(this, CHANNEL_ID)
@@ -283,11 +274,16 @@ class GitCloneService : Service() {
                     name
                 },
             )
-            .setContentIntent(openAppIntent())
+            .setContentIntent(ForegroundServiceSupport.openMainActivityIntent(this))
             .addAction(
                 R.drawable.ic_background_cancel,
                 getString(R.string.git_clone_notification_cancel),
-                cancelCloneIntent(),
+                ForegroundServiceSupport.serviceActionIntent(
+                    this,
+                    GitCloneService::class.java,
+                    requestCode = 1,
+                    action = ACTION_CANCEL,
+                ),
             )
             .setOngoing(true)
             .setOnlyAlertOnce(true)
@@ -300,15 +296,6 @@ class GitCloneService : Service() {
         }
         return builder.build()
     }
-
-    private fun openAppIntent(): PendingIntent = PendingIntent.getActivity(
-        this,
-        0,
-        Intent(this, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-        },
-        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-    )
 
     private fun createNotificationChannel() {
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -325,17 +312,8 @@ class GitCloneService : Service() {
         )
     }
 
-    private fun acquireWakeLock() {
-        if (wakeLock?.isHeld == true) return
-
-        val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
-        wakeLock = powerManager.newWakeLock(
-            PowerManager.PARTIAL_WAKE_LOCK,
-            "Roxum::GitClone",
-        ).apply {
-            setReferenceCounted(false)
-            // Generous cap so a hung git cannot keep the CPU awake forever.
-            acquire(WAKE_LOCK_TIMEOUT_MS)
-        }
+    private fun releaseWakeLock() {
+        ForegroundServiceSupport.releaseWakeLock(wakeLock)
+        wakeLock = null
     }
 }

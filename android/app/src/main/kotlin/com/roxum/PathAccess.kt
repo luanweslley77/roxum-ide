@@ -43,37 +43,38 @@ internal object PathAccess {
     private fun entries(context: Context): Set<String> {
         pending?.let { return it }
         val prefs = journal(context)
-        var keys = prefs.all.keys.toSet()
-        if (keys.isEmpty()) {
-            // Carry forward reservations written under the old journal name.
-            val legacy = context.getSharedPreferences(LEGACY_JOURNAL_PREFS, Context.MODE_PRIVATE)
-            val legacyKeys = legacy.all.keys.toSet()
-            if (legacyKeys.isNotEmpty()) {
-                val editor = prefs.edit().clear()
-                legacyKeys.forEach { editor.putBoolean(it, true) }
-                if (editor.commit()) {
-                    legacy.edit().clear().apply()
-                    keys = legacyKeys
-                }
-            }
-        }
+        val keys = prefs.all.keys.toSet().ifEmpty { migrateLegacyEntries(context, prefs) }
         pending = keys
         return keys
     }
 
-    private fun save(context: Context, target: String, blocked: Boolean): Boolean {
-        val old = entries(context)
-        val updated = if (blocked) old + target else old - target
+    private fun migrateLegacyEntries(
+        context: Context,
+        prefs: android.content.SharedPreferences,
+    ): Set<String> {
+        // Carry forward reservations written under the old journal name.
+        val legacy = context.getSharedPreferences(LEGACY_JOURNAL_PREFS, Context.MODE_PRIVATE)
+        val legacyKeys = legacy.all.keys.toSet()
+        if (legacyKeys.isEmpty()) return emptySet()
+        val editor = prefs.edit().clear()
+        legacyKeys.forEach { editor.putBoolean(it, true) }
+        if (!editor.commit()) return emptySet()
+        legacy.edit().clear().apply()
+        return legacyKeys
+    }
+
+    private fun saveEntries(context: Context, updated: Set<String>): Boolean {
         val editor = journal(context).edit().clear()
         updated.forEach { editor.putBoolean(it, true) }
         if (!editor.commit()) return false
         pending = updated
-        main.post { onChanged?.invoke(snapshot(context)) }
+        val snapshot = updated.toList()
+        main.post { onChanged?.invoke(snapshot) }
         return true
     }
 
     private fun key(path: String): String {
-        val normalized = path.trimEnd('/')
+        val normalized = path.trimEnd('/').ifEmpty { "/" }
         // Treat case aliases conservatively on Android's emulated storage,
         // including the interval before mkdir makes its final casing observable.
         return if (contains(SafPaths.sharedStorageRoot.toString(), normalized)) {
@@ -88,7 +89,9 @@ internal object PathAccess {
 
     private fun aliases(path: String): List<String> {
         val file = File(path).absoluteFile
-        return listOf(file.toPath().normalize().toString(), file.canonicalPath).map(::key)
+        return listOf(file.toPath().normalize().toString(), file.canonicalPath)
+            .map(::key)
+            .distinct()
     }
 
     private fun isHiddenPath(path: String): Boolean =
@@ -144,14 +147,14 @@ internal object PathAccess {
                 contains(it, name) || contains(name, it)
             }
         ) return false
-        if (!save(context, path, blocked = true)) return false
+        if (!saveEntries(context, entries(context) + path)) return false
         liveReservation = path
         return true
     }
 
     @Synchronized
     fun releaseReservation(context: Context, target: Path): Boolean =
-        save(context, target.toString(), blocked = false)
+        saveEntries(context, entries(context) - target.toString())
 
     @Synchronized
     fun finishReservation() {
@@ -160,11 +163,14 @@ internal object PathAccess {
 
     @Synchronized
     fun forgetMissing(context: Context) {
+        val current = entries(context)
+        if (current.isEmpty()) return
         // A surviving tree may have been replaced; never traverse it.
-        for (target in entries(context)) {
-            if (target != liveReservation && Files.notExists(File(target).toPath(), NOFOLLOW_LINKS)) {
-                save(context, target, blocked = false)
-            }
+        val missing = current.filter { target ->
+            target != liveReservation && Files.notExists(File(target).toPath(), NOFOLLOW_LINKS)
+        }.toSet()
+        if (missing.isNotEmpty()) {
+            saveEntries(context, current - missing)
         }
     }
 }
