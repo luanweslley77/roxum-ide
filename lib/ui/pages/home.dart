@@ -175,143 +175,55 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     GitClone clone,
     String repoName,
     BuildContext dialogContext,
-  ) async {
-    final l10n = AppLocalizations.of(context)!;
-    final navigator = Navigator.of(context, rootNavigator: true);
-
-    void showMessage(
-      String message, {
-      Color? backgroundColor,
-      SnackBarAction? action,
-    }) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(message),
-          backgroundColor: backgroundColor,
-          action: action,
-          duration: Duration(seconds: action == null ? 3 : 6),
-        ),
-      );
-    }
-
-    try {
-      final result = await clone.result;
-      if (!mounted) return;
-      if (result == null) {
-        if (dialogContext.mounted) {
-          final route = ModalRoute.of(dialogContext);
-          if (route?.isCurrent == true) Navigator.of(dialogContext).pop();
-        }
-        showMessage(l10n.cloneCancelled);
-        return;
-      }
-
-      if (result.existing) {
-        showMessage(
-          l10n.directoryAlreadyExists(repoName),
-          backgroundColor: Colors.orange,
-        );
-        await Future.delayed(const Duration(milliseconds: 500));
-        if (!mounted) return;
-      }
-
-      void openEditor() {
-        if (!mounted || !navigator.mounted) return;
-        unawaited(
-          navigator.push(
-            PageRouteBuilder(
-              pageBuilder: (context, animation, secondaryAnimation) => EditorPage(
-                rootDir: result.path,
-                isCloned: true,
-                isProject: true,
-                languageDetails: null,
-              ),
-              transitionsBuilder: (context, animation, secondaryAnimation, child) {
-                return SizeTransition(sizeFactor: animation, child: child);
-              },
+  ) => presentCloneOutcome(
+    clone: clone,
+    repoName: repoName,
+    originContext: context,
+    surfaceContext: dialogContext,
+    delayWhenExisting: true,
+    onErrorDialog: (currentContext, message) {
+      final l10n = AppLocalizations.of(currentContext)!;
+      final appTheme = currentContext.read<AppThemeBloc>().state.appTheme;
+      showDialog(
+        context: currentContext,
+        builder: (errorContext) => Dialog(
+          backgroundColor: appTheme.isDark
+              ? const Color(0xff2b2b2b)
+              : const Color.fromARGB(255, 240, 240, 240),
+          child: Container(
+            width: 300,
+            padding: const EdgeInsets.all(20),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Icon(Icons.info_outline, color: Colors.red, size: 48),
+                const SizedBox(height: 16),
+                Text(
+                  l10n.failedToCloneRepo,
+                  style: TextStyle(
+                    color: appTheme.selectScreenCardTextColor,
+                    fontSize: 18,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  message,
+                  style: TextStyle(color: appTheme.selectScreenCardTextColor),
+                  textAlign: TextAlign.center,
+                ),
+                const SizedBox(height: 16),
+                ElevatedButton(
+                  onPressed: () => Navigator.of(errorContext).pop(),
+                  child: Text(l10n.ok),
+                ),
+              ],
             ),
           ),
-        );
-      }
-
-      if (dialogContext.mounted) {
-        final route = ModalRoute.of(dialogContext);
-        if (route?.isCurrent == true) {
-          Navigator.of(dialogContext).pop();
-          openEditor();
-          return;
-        }
-      }
-      showMessage(
-        l10n.cloneCompleted(repoName),
-        action: SnackBarAction(
-          label: l10n.openAction,
-          onPressed: openEditor,
         ),
       );
-    } catch (e) {
-      if (!mounted) return;
-      final message = e is PlatformException
-          ? e.message ?? l10n.failedToCloneRepo
-          : l10n.failedToCloneRepo;
-      if (dialogContext.mounted &&
-          ModalRoute.of(dialogContext)?.isCurrent == true) {
-        showDialog(
-          context: dialogContext,
-          builder: (_) => Dialog(
-            backgroundColor: context.read<AppThemeBloc>().state.appTheme.isDark
-                ? const Color(0xff2b2b2b)
-                : const Color.fromARGB(255, 240, 240, 240),
-            child: Container(
-              width: 300,
-              padding: const EdgeInsets.all(20),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(Icons.info_outline, color: Colors.red, size: 48),
-                  const SizedBox(height: 16),
-                  Text(
-                    l10n.failedToCloneRepo,
-                    style: TextStyle(
-                      color: context
-                          .read<AppThemeBloc>()
-                          .state
-                          .appTheme
-                          .selectScreenCardTextColor,
-                      fontSize: 18,
-                      fontWeight: FontWeight.bold,
-                    ),
-                  ),
-                  const SizedBox(height: 8),
-                  Text(
-                    message,
-                    style: TextStyle(
-                      color: context
-                          .read<AppThemeBloc>()
-                          .state
-                          .appTheme
-                          .selectScreenCardTextColor,
-                    ),
-                    textAlign: TextAlign.center,
-                  ),
-                  const SizedBox(height: 16),
-                  ElevatedButton(
-                    onPressed: () {
-                      Navigator.of(context).pop();
-                    },
-                    child: Text(l10n.ok),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        );
-      } else {
-        showMessage(message, backgroundColor: Colors.red);
-      }
-    }
-  }
+    },
+  );
 
   @override
   Widget build(BuildContext context) {

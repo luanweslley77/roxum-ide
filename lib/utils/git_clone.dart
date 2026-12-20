@@ -9,6 +9,22 @@ import 'package:flutter/services.dart';
 // stays clone-specific; PathAccess registration hides it from shared views.
 const cloneStagingDirectoryName = '.roxum-clone-tmp';
 
+/// Extracts the repository folder name from a clone URL, stripping credentials,
+/// fragments, queries, trailing separators, and any `.git` suffix.
+String extractRepositoryName(String url) {
+  var cleaned = url.replaceFirstMapped(
+    RegExp(r'^([a-zA-Z][\w+.-]*://)?[^/]*@'),
+    (match) => match.group(1) ?? '',
+  );
+  cleaned = cleaned.split('#').first.split('?').first;
+  cleaned = cleaned.replaceFirst(RegExp(r'[/:]+$'), '');
+  final repository = cleaned.split(RegExp(r'[:/]')).last;
+  if (repository.toLowerCase().endsWith('.git')) {
+    return repository.substring(0, repository.length - 4);
+  }
+  return repository;
+}
+
 /// Accepts the GitHub links people usually copy (repository pages, branch or
 /// file pages, pull requests, links without a scheme, SSH clone links) and
 /// turns them into the canonical HTTPS clone URL. Other URLs pass through.
@@ -74,8 +90,6 @@ class GitClone {
   GitClone._adopted(this._id, {required this.displayName, double? progress}) {
     this.progress.value = progress;
     _adopted = true;
-    active.value = this;
-    _adoptedSubscription = _listenProgress((_) {});
     result = Completer<CloneResult?>().future;
   }
 
@@ -83,8 +97,9 @@ class GitClone {
   final String displayName;
 
   static const _channel = MethodChannel('roxum/git_clone');
-  static final _progress = const EventChannel('roxum/git_clone/progress')
-      .receiveBroadcastStream();
+  static final _progress = const EventChannel(
+    'roxum/git_clone/progress',
+  ).receiveBroadcastStream();
   static final _random = Random.secure();
   static String _newId() =>
       List.generate(4, (_) => _random.nextInt(1 << 32)).join('-');
@@ -103,47 +118,38 @@ class GitClone {
   static String _displayName(String? name, String url) {
     final typed = name?.trim();
     if (typed != null && typed.isNotEmpty) return typed;
-    var cleaned = url.replaceFirstMapped(
-      RegExp(r'^([a-zA-Z][\w+.-]*://)?[^/]*@'),
-      (match) => match.group(1) ?? '',
-    );
-    cleaned = cleaned.split('#').first.split('?').first;
-    cleaned = cleaned.replaceFirst(RegExp(r'[/:]+$'), '');
-    final parts = cleaned.split(RegExp(r'[:/]'));
-    var repository = parts.last;
-    if (repository.endsWith('.git')) {
-      repository = repository.substring(0, repository.length - 4);
-    }
+    final repository = extractRepositoryName(url);
     return repository.isEmpty ? 'repository' : repository;
   }
 
-  static Future<void> refreshNotificationsEnabled() async {
+  static Future<void> _updateNotificationsEnabled(
+    String method,
+    String errorLabel,
+  ) async {
     if (!Platform.isAndroid) return;
     try {
-      final enabled = await _channel.invokeMethod<bool>('notificationsEnabled');
+      final enabled = await _channel.invokeMethod<bool>(method);
       if (enabled != null) notificationsEnabled.value = enabled;
     } on MissingPluginException {
       notificationsEnabled.value = true;
     } on PlatformException catch (e) {
-      debugPrint('Could not read notification state: ${e.message}');
+      debugPrint('$errorLabel: ${e.message}');
     }
   }
 
+  static Future<void> refreshNotificationsEnabled() =>
+      _updateNotificationsEnabled(
+        'notificationsEnabled',
+        'Could not read notification state',
+      );
+
   /// Asks for notification permission the first time only; later calls just
   /// report the current state so Android does not silently ignore the request.
-  static Future<void> promptNotificationPermissionIfNew() async {
-    if (!Platform.isAndroid) return;
-    try {
-      final enabled = await _channel.invokeMethod<bool>(
+  static Future<void> promptNotificationPermissionIfNew() =>
+      _updateNotificationsEnabled(
         'promptNotificationPermissionIfNew',
+        'Could not request notification permission',
       );
-      if (enabled != null) notificationsEnabled.value = enabled;
-    } on MissingPluginException {
-      notificationsEnabled.value = true;
-    } on PlatformException catch (e) {
-      debugPrint('Could not request notification permission: ${e.message}');
-    }
-  }
 
   static Future<void> openNotificationSettings() async {
     if (!Platform.isAndroid) return;
@@ -156,6 +162,17 @@ class GitClone {
     }
   }
 
+  static Future<Map<String, dynamic>?> _queryActiveClone() async {
+    try {
+      return await _channel.invokeMapMethod<String, dynamic>('activeClone');
+    } on MissingPluginException {
+      return null;
+    } on PlatformException catch (e) {
+      debugPrint('Could not read the active clone: ${e.message}');
+      return null;
+    }
+  }
+
   /// Reattaches to a clone that kept running natively after the Flutter
   /// engine was recreated (for example after the app task was removed), and
   /// forgets an adopted clone that already finished.
@@ -163,44 +180,32 @@ class GitClone {
     if (!Platform.isAndroid) return;
     final current = active.value;
     if (current != null) {
-      if (!current._adopted) return;
-      try {
-        final info = await _channel.invokeMapMethod<String, dynamic>(
-          'activeClone',
-        );
-        if (info == null) current._releaseAdopted();
-      } on MissingPluginException {
-        // No native clone channel.
-      } on PlatformException catch (e) {
-        debugPrint('Could not read the active clone: ${e.message}');
+      if (current._adopted && await _queryActiveClone() == null) {
+        current._releaseAdopted();
       }
       return;
     }
-    try {
-      final info = await _channel.invokeMapMethod<String, dynamic>(
-        'activeClone',
-      );
-      if (info == null || active.value != null) return;
-      final id = info['id'] as String?;
-      if (id == null || id.isEmpty) return;
-      final name = info['name'] as String?;
-      final percent = (info['percent'] as num?)?.toDouble();
-      final adopted = GitClone._adopted(
-        id,
-        displayName: name == null || name.trim().isEmpty ? 'repository' : name,
-        progress: percent == null ? null : (percent / 100.0).clamp(0.0, 1.0),
-      );
-      // The listener above is registered before this query; if the clone
-      // already finished, the query sees it gone and we discard the adoption.
-      final stillActive = await _channel.invokeMapMethod<String, dynamic>(
-        'activeClone',
-      );
-      if (stillActive == null) adopted._releaseAdopted();
-    } on MissingPluginException {
-      // No native clone channel.
-    } on PlatformException catch (e) {
-      debugPrint('Could not read the active clone: ${e.message}');
+    final info = await _queryActiveClone();
+    if (info == null || active.value != null) return;
+    final id = info['id'] as String?;
+    if (id == null || id.isEmpty) return;
+    final name = info['name'] as String?;
+    final percent = (info['percent'] as num?)?.toDouble();
+    final adopted = GitClone._adopted(
+      id,
+      displayName: name == null || name.trim().isEmpty ? 'repository' : name,
+      progress: percent == null ? null : (percent / 100.0).clamp(0.0, 1.0),
+    );
+    // Subscribe before re-checking activeClone so a terminal event cannot slip
+    // between the query and listener registration, while avoiding UI flicker if
+    // the clone already finished.
+    final subscription = adopted._listenProgress((_) {});
+    adopted._adoptedSubscription = subscription;
+    if (await _queryActiveClone() == null || active.value != null) {
+      adopted._releaseAdopted();
+      return;
     }
+    active.value = adopted;
   }
 
   final String _id;
@@ -246,6 +251,8 @@ class GitClone {
   Future<void> cancel() async {
     try {
       await _channel.invokeMethod<bool>('cancel', {'id': _id});
+    } on MissingPluginException {
+      // No native clone channel is available.
     } on PlatformException {
       debugPrint('Could not request clone cancellation');
     }

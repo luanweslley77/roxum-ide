@@ -46,27 +46,19 @@ class _CloningButtonState extends State<CloningButton> {
 
   @override
   Widget build(BuildContext context) {
-    final rawStyle = widget.style;
-    final foreground =
-        rawStyle?.foregroundColor?.resolve(const <WidgetState>{}) ??
-            Theme.of(context).colorScheme.primary;
-    final background =
-        rawStyle?.backgroundColor?.resolve(const <WidgetState>{});
-    // Keep the button filled while it is cloning instead of falling back to
-    // the default grey disabled style, which hid the percentage text.
-    final busyStyle = _cloning && rawStyle != null
-        ? rawStyle.copyWith(
-            backgroundColor: background == null
-                ? rawStyle.backgroundColor
-                : WidgetStatePropertyAll<Color?>(background),
-            foregroundColor: WidgetStatePropertyAll<Color?>(foreground),
-          )
-        : rawStyle;
+    final resolved = filledProgressButtonStyle(
+      context,
+      widget.style,
+      busy: _cloning,
+    );
     return ElevatedButton(
       onPressed: _cloning ? null : _start,
-      style: busyStyle,
+      style: resolved.style,
       child: _cloning
-          ? CloneProgressContent(progress: _progress, foreground: foreground)
+          ? CloneProgressContent(
+              progress: _progress,
+              foreground: resolved.foreground,
+            )
           : widget.idleChild,
     );
   }

@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
 
-import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
@@ -10,7 +9,6 @@ import 'package:http/http.dart' as http;
 import 'package:url_launcher/url_launcher.dart';
 import 'package:roxum/bloc/repo_bloc/repo_bloc.dart';
 import 'package:roxum/bloc/ui_bloc/ui_bloc.dart';
-import 'package:roxum/ui/pages/editor_page.dart';
 import 'package:roxum/utils/constants.dart';
 import 'package:roxum/utils/functions.dart';
 import 'package:roxum/cloning_button.dart';
@@ -167,102 +165,21 @@ class _GithubPageState extends State<GithubPage> {
     Map<String, dynamic> repo,
     AppTheme appTheme,
     void Function(double progress) onProgress,
-  ) async {
+  ) {
     final cloneUrl = repo['clone_url'] as String;
     final repoName = repo['name'] as String;
-    var repoUrl = cloneUrl;
-
-    if (repo['private'] == true && _token != null) {
-      repoUrl = repoUrl.replaceFirst('https://', 'https://$_token@');
-    }
-
-    final navigator = Navigator.of(sheetContext, rootNavigator: true);
-    final messenger = ScaffoldMessenger.of(context);
-    final l10n = AppLocalizations.of(context)!;
+    final repoUrl = repo['private'] == true && _token != null
+        ? cloneUrl.replaceFirst('https://', 'https://$_token@')
+        : cloneUrl;
     final clone = GitClone(projectDir, repoUrl, onProgress, name: repoName);
-
-    void showMessage(
-      String message, {
-      Color? backgroundColor,
-      SnackBarAction? action,
-    }) {
-      if (!messenger.mounted) return;
-      messenger.showSnackBar(
-        SnackBar(
-          content: Text(message),
-          backgroundColor: backgroundColor,
-          action: action,
-          duration: Duration(seconds: action == null ? 3 : 6),
-        ),
-      );
-    }
-
-    void openEditor(String path) {
-      if (!navigator.mounted) return;
-      unawaited(
-        navigator.push(
-          PageRouteBuilder(
-            pageBuilder: (context, animation, secondaryAnimation) => EditorPage(
-              rootDir: path,
-              isCloned: true,
-              languageDetails: null,
-              isProject: true,
-            ),
-            transitionsBuilder: (context, animation, secondaryAnimation, child) {
-              return SizeTransition(sizeFactor: animation, child: child);
-            },
-          ),
-        ),
-      );
-    }
-
-    try {
-      final result = await clone.result;
-      if (result == null) {
-        if (sheetContext.mounted) {
-          final route = ModalRoute.of(sheetContext);
-          if (route?.isCurrent == true) Navigator.of(sheetContext).pop();
-        }
-        showMessage(l10n.cloneCancelled);
-        return;
-      }
-
-      final path = result.path;
-      if (result.existing) {
-        showMessage(
-          l10n.directoryAlreadyExists(repoName),
-          backgroundColor: Colors.orange,
-        );
-      }
-
-      if (sheetContext.mounted) {
-        final route = ModalRoute.of(sheetContext);
-        if (route?.isCurrent == true) {
-          Navigator.of(sheetContext).pop();
-          openEditor(path);
-          return;
-        }
-      }
-      showMessage(
-        l10n.cloneCompleted(repoName),
-        action: SnackBarAction(
-          label: l10n.openAction,
-          onPressed: () => openEditor(path),
-        ),
-      );
-    } catch (e) {
-      final message = e is PlatformException
-          ? e.message ?? l10n.failedToCloneRepo
-          : l10n.failedToCloneRepo;
-      if (sheetContext.mounted) {
-        final route = ModalRoute.of(sheetContext);
-        if (route?.isCurrent == true) {
-          _showErrorDialog(sheetContext, 'Clone Failed', message, appTheme);
-          return;
-        }
-      }
-      showMessage(message, backgroundColor: Colors.red);
-    }
+    return presentCloneOutcome(
+      clone: clone,
+      repoName: repoName,
+      originContext: context,
+      surfaceContext: sheetContext,
+      onErrorDialog: (currentContext, message) =>
+          _showErrorDialog(currentContext, 'Clone Failed', message, appTheme),
+    );
   }
 
   List<dynamic> get _filteredRepos {

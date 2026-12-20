@@ -1,7 +1,132 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:roxum/l10n/app_localizations.dart';
+import 'package:roxum/ui/pages/editor_page.dart';
 import 'package:roxum/utils/git_clone.dart';
+
+/// Resolves a disabled button style that keeps its filled colors visible while
+/// displaying clone progress and percentage.
+({ButtonStyle? style, Color foreground}) filledProgressButtonStyle(
+  BuildContext context,
+  ButtonStyle? rawStyle, {
+  required bool busy,
+}) {
+  final foreground =
+      rawStyle?.foregroundColor?.resolve(const <WidgetState>{}) ??
+      Theme.of(context).colorScheme.primary;
+  if (!busy) return (style: rawStyle, foreground: foreground);
+  final background = rawStyle?.backgroundColor?.resolve(const <WidgetState>{});
+  final baseStyle = rawStyle ?? const ButtonStyle();
+  return (
+    style: baseStyle.copyWith(
+      backgroundColor: background == null
+          ? baseStyle.backgroundColor
+          : WidgetStatePropertyAll<Color?>(background),
+      foregroundColor: WidgetStatePropertyAll<Color?>(foreground),
+    ),
+    foreground: foreground,
+  );
+}
+
+/// Shared completion and error presentation for clone flows started from Home
+/// or the GitHub browser so both behave identically when dismissed mid-clone.
+Future<void> presentCloneOutcome({
+  required GitClone clone,
+  required String repoName,
+  required BuildContext originContext,
+  required BuildContext surfaceContext,
+  required void Function(BuildContext currentContext, String message)
+  onErrorDialog,
+  bool delayWhenExisting = false,
+}) async {
+  final l10n = AppLocalizations.of(originContext)!;
+  final navigator = Navigator.of(surfaceContext, rootNavigator: true);
+  final messenger = ScaffoldMessenger.of(originContext);
+
+  void showMessage(
+    String message, {
+    Color? backgroundColor,
+    SnackBarAction? action,
+  }) {
+    if (!messenger.mounted) return;
+    messenger.showSnackBar(
+      SnackBar(
+        content: Text(message),
+        backgroundColor: backgroundColor,
+        action: action,
+        duration: Duration(seconds: action == null ? 3 : 6),
+      ),
+    );
+  }
+
+  void openEditor(String projectPath) {
+    if (!navigator.mounted) return;
+    unawaited(
+      navigator.push(
+        PageRouteBuilder(
+          pageBuilder: (context, animation, secondaryAnimation) => EditorPage(
+            rootDir: projectPath,
+            isCloned: true,
+            isProject: true,
+            languageDetails: null,
+          ),
+          transitionsBuilder: (context, animation, secondaryAnimation, child) {
+            return SizeTransition(sizeFactor: animation, child: child);
+          },
+        ),
+      ),
+    );
+  }
+
+  try {
+    final result = await clone.result;
+    if (result == null) {
+      if (surfaceContext.mounted &&
+          ModalRoute.of(surfaceContext)?.isCurrent == true) {
+        Navigator.of(surfaceContext).pop();
+      }
+      showMessage(l10n.cloneCancelled);
+      return;
+    }
+
+    if (result.existing) {
+      showMessage(
+        l10n.directoryAlreadyExists(repoName),
+        backgroundColor: Colors.orange,
+      );
+      if (delayWhenExisting) {
+        await Future.delayed(const Duration(milliseconds: 500));
+      }
+    }
+
+    if (surfaceContext.mounted &&
+        ModalRoute.of(surfaceContext)?.isCurrent == true) {
+      Navigator.of(surfaceContext).pop();
+      openEditor(result.path);
+      return;
+    }
+    showMessage(
+      l10n.cloneCompleted(repoName),
+      action: SnackBarAction(
+        label: l10n.openAction,
+        onPressed: () => openEditor(result.path),
+      ),
+    );
+  } catch (e) {
+    final message = e is PlatformException
+        ? e.message ?? l10n.failedToCloneRepo
+        : l10n.failedToCloneRepo;
+    if (surfaceContext.mounted &&
+        ModalRoute.of(surfaceContext)?.isCurrent == true) {
+      onErrorDialog(surfaceContext, message);
+      return;
+    }
+    showMessage(message, backgroundColor: Colors.red);
+  }
+}
 
 /// Spinner (indeterminate until the first progress report) and percentage
 /// used inside the cloning buttons and the active clone controls.
@@ -49,39 +174,23 @@ class CloneProgressContent extends StatelessWidget {
 /// Disabled progress button for a clone that is already running (for example a
 /// repository details sheet reopened while its clone is active).
 class CloneProgressButton extends StatelessWidget {
-  const CloneProgressButton({
-    super.key,
-    required this.progress,
-    this.style,
-  });
+  const CloneProgressButton({super.key, required this.progress, this.style});
 
   final ValueListenable<double?> progress;
   final ButtonStyle? style;
 
   @override
   Widget build(BuildContext context) {
-    final rawStyle = style;
-    final foreground =
-        rawStyle?.foregroundColor?.resolve(const <WidgetState>{}) ??
-            Theme.of(context).colorScheme.primary;
-    final background =
-        rawStyle?.backgroundColor?.resolve(const <WidgetState>{});
-    final baseStyle = rawStyle ?? const ButtonStyle();
-    final progressStyle = baseStyle.copyWith(
-      backgroundColor: background == null
-          ? baseStyle.backgroundColor
-          : WidgetStatePropertyAll<Color?>(background),
-      foregroundColor: WidgetStatePropertyAll<Color?>(foreground),
-    );
+    final resolved = filledProgressButtonStyle(context, style, busy: true);
     return ValueListenableBuilder<double?>(
       valueListenable: progress,
       builder: (context, value, _) {
         return ElevatedButton(
           onPressed: null,
-          style: progressStyle,
+          style: resolved.style,
           child: CloneProgressContent(
             progress: value,
-            foreground: foreground,
+            foreground: resolved.foreground,
           ),
         );
       },

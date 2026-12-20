@@ -22,6 +22,7 @@ import 'package:http/http.dart' as http;
 import 'package:path/path.dart' as path;
 import '../terminal/terminal.dart';
 import '../utils/constants.dart';
+import 'git_clone.dart';
 import 'path_access.dart';
 import '../utils/languages.dart';
 
@@ -1547,24 +1548,7 @@ Future<void> clearGitCredentials() async {
   }
 }
 
-String extractRepoName(String url) {
-  url = url.replaceFirstMapped(
-    RegExp(r'^([a-zA-Z][\w+.-]*://)?[^/]*@'),
-    (match) => match.group(1) ?? '',
-  );
-  url = url.split('#').first.split('?').first;
-  // A pasted URL often ends with a separator; without this the last segment is
-  // empty and a name git itself would have derived becomes a rejection.
-  url = url.replaceFirst(RegExp(r'[/:]+$'), '');
-  final parts = url.split(RegExp(r'[:/]'));
-  if (parts.isEmpty) return '';
-  String repoName = parts.last;
-  if (repoName.endsWith('.git')) {
-    repoName = repoName.substring(0, repoName.length - 4);
-  }
-
-  return repoName;
-}
+String extractRepoName(String url) => extractRepositoryName(url);
 
 Future<File?> pickFile() async {
   if (Platform.isAndroid) {

@@ -42,6 +42,7 @@ class PathAccess {
       ValueNotifier<List<String>>([]);
   static final Set<String> _hiddenSegments = <String>{};
   static final Set<String> _hiddenPrefixes = <String>{};
+  static StreamSubscription<dynamic>? _visibilitySubscription;
 
   static ValueListenable<List<String>> get visibility => _blocked;
 
@@ -61,13 +62,14 @@ class PathAccess {
 
   static Future<void> watchVisibility() async {
     if (!Platform.isAndroid) return;
-    const EventChannel('roxum/path_access/visibility')
-        .receiveBroadcastStream()
-        .listen(
-          (event) => _blocked.value = (event as List).cast<String>(),
-          onError: (Object _) =>
-              debugPrint('Path access visibility updates are unavailable'),
-        );
+    _visibilitySubscription ??=
+        const EventChannel('roxum/path_access/visibility')
+            .receiveBroadcastStream()
+            .listen(
+              (event) => _blocked.value = (event as List).cast<String>(),
+              onError: (Object _) =>
+                  debugPrint('Path access visibility updates are unavailable'),
+            );
     try {
       _blocked.value =
           await _channel.invokeListMethod<String>('blockedPaths') ?? [];
@@ -80,8 +82,9 @@ class PathAccess {
     final normalized = path.normalize(path.absolute(location)).toLowerCase();
     if (path.split(normalized).any(_isHiddenSegment)) return true;
     bool matches(String candidate) => _blocked.value.any((target) {
-      final prefix = target.toLowerCase();
-      return candidate == prefix || candidate.startsWith('$prefix/');
+      final prefix = target.toLowerCase().replaceFirst(RegExp(r'/+$'), '');
+      return prefix.isNotEmpty &&
+          (candidate == prefix || candidate.startsWith('$prefix/'));
     });
     if (matches(normalized)) return true;
     if (_blocked.value.isEmpty) return false;
