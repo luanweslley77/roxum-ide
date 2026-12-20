@@ -33,6 +33,7 @@ class FolderImportService : Service() {
         private const val CHANNEL_ID = "roxum_folder_import"
         private const val NOTIFICATION_ID = 1749
         private const val EXTRA_URI = "treeUri"
+        private const val ACTION_CANCEL = "com.roxum.action.CANCEL_FOLDER_IMPORT"
         private const val WAKE_LOCK_TIMEOUT_MS = 7 * 60 * 60 * 1000L
         private const val START_TIMEOUT_MS = 10_000L
         private const val MAX_IMPORT_MS = 6 * 60 * 60 * 1000L
@@ -40,6 +41,19 @@ class FolderImportService : Service() {
 
         private val main = Handler(Looper.getMainLooper())
         private var active: ImportRequest? = null
+        private var activeProgress: Pair<Long, Long>? = null
+
+        /** Current import state for a Flutter listener that attaches mid-run. */
+        internal fun activeSnapshot(): Map<String, Any?>? {
+            val request = active ?: return null
+            val (copied, total) = activeProgress ?: (0L to 0L)
+            return mapOf(
+                "state" to "running",
+                "name" to request.displayName,
+                "copied" to copied,
+                "total" to total,
+            )
+        }
 
         /**
          * Starts one import and answers the outcome through [onResult].
@@ -50,7 +64,7 @@ class FolderImportService : Service() {
         internal fun start(
             context: Context,
             treeUri: Uri,
-            onProgress: (Long, Long) -> Unit,
+            onProgress: (String, Long, Long) -> Unit,
             onResult: (ImportResult) -> Unit,
         ): String? {
             if (active != null) return "Another folder import is already running"
@@ -60,6 +74,7 @@ class FolderImportService : Service() {
                 onResult = onResult,
             )
             active = request
+            activeProgress = null
             val timeout = Runnable {
                 if (active === request && !request.promoted) {
                     finish(request, ImportResult.Failed("The background service could not start"))
@@ -75,6 +90,7 @@ class FolderImportService : Service() {
             } catch (e: RuntimeException) {
                 Log.w(TAG, "Could not start folder import service", e)
                 active = null
+                activeProgress = null
                 main.removeCallbacks(timeout)
                 request.startTimeout = null
                 return "Could not start the background folder import"
@@ -107,6 +123,7 @@ class FolderImportService : Service() {
         private fun finish(request: ImportRequest, result: ImportResult) {
             if (active !== request) return
             active = null
+            activeProgress = null
             request.startTimeout?.let(main::removeCallbacks)
             request.watchdog?.let(main::removeCallbacks)
             request.abortTimeout?.let(main::removeCallbacks)
@@ -129,12 +146,17 @@ class FolderImportService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_CANCEL) {
+            abort()
+            if (active == null) stopSelfResult(startId)
+            return START_NOT_STICKY
+        }
         createNotificationChannel()
         val request = active
         if (request == null) {
             // startForegroundService requires promotion even for an
             // abandoned start, then the service can stop immediately.
-            promoteToForeground(buildNotification(FolderImportNames.DEFAULT_TARGET, null))
+            promoteToForeground(buildNotification("", null))
             stopSelfResult(startId)
             return START_NOT_STICKY
         }
@@ -213,6 +235,7 @@ class FolderImportService : Service() {
         val owned = session
         if (owned != null && owned === active) {
             active = null
+            activeProgress = null
             owned.cancel()
             owned.startTimeout?.let(main::removeCallbacks)
             owned.watchdog?.let(main::removeCallbacks)
@@ -240,8 +263,9 @@ class FolderImportService : Service() {
 
     private fun onProgress(request: ImportRequest, copied: Long, total: Long) {
         wakeLock?.acquire(WAKE_LOCK_TIMEOUT_MS)
+        activeProgress = copied to total
         try {
-            request.onProgress(copied, total)
+            request.onProgress(request.displayName, copied, total)
         } catch (e: Throwable) {
             Log.w(TAG, "Folder import progress callback failed", e)
         }
@@ -274,21 +298,44 @@ class FolderImportService : Service() {
         false
     }
 
+    private fun cancelImportIntent(): PendingIntent = PendingIntent.getService(
+        this,
+        2,
+        Intent(this, FolderImportService::class.java).setAction(ACTION_CANCEL),
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+    )
+
     private fun buildNotification(name: String, progress: Double?): Notification {
+        val percent = progress?.let { (it * 100).roundToInt().coerceIn(0, 100) }
+        val displayName = name.ifBlank { getString(R.string.folder_import_notification_preparing) }
+        val content = if (percent != null) {
+            getString(R.string.folder_import_notification_progress, displayName, percent)
+        } else {
+            displayName
+        }
         val builder = Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_background_progress_notification)
             .setContentTitle(getString(R.string.folder_import_notification_title))
-            .setContentText(name)
+            .setContentText(content)
             .setContentIntent(openAppIntent())
+            .addAction(
+                R.drawable.ic_git_clone_cancel,
+                getString(R.string.folder_import_notification_cancel),
+                cancelImportIntent(),
+            )
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setShowWhen(false)
             .setCategory(Notification.CATEGORY_PROGRESS)
-        if (progress == null) {
-            builder.setProgress(0, 0, true)
-        } else {
-            val percent = (progress * 100).roundToInt().coerceIn(0, 100)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            // FGS notices are deferred by up to 10 s by default; a short
+            // folder import would finish before the user ever sees it.
+            builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
+        }
+        if (percent != null) {
             builder.setProgress(100, percent, false)
+        } else {
+            builder.setProgress(0, 0, true)
         }
         return builder.build()
     }

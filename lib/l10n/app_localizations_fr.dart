@@ -448,5 +448,19 @@ class AppLocalizationsFr extends AppLocalizations {
   }
 
   @override
+  String get importingFolder => 'Importation du dossier...';
+
+  @override
+  String importingFolderPercent(int percent) {
+    return 'Importation du dossier... $percent%';
+  }
+
+  @override
+  String get folderImportCancelled => 'Importation du dossier annulée';
+
+  @override
+  String get folderImported => 'Dossier importé';
+
+  @override
   String get openAction => 'Ouvrir';
 }

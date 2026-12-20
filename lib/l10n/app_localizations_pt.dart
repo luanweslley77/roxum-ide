@@ -448,5 +448,19 @@ class AppLocalizationsPt extends AppLocalizations {
   }
 
   @override
+  String get importingFolder => 'Importando pasta...';
+
+  @override
+  String importingFolderPercent(int percent) {
+    return 'Importando pasta... $percent%';
+  }
+
+  @override
+  String get folderImportCancelled => 'Importação de pasta cancelada';
+
+  @override
+  String get folderImported => 'Pasta importada';
+
+  @override
   String get openAction => 'Abrir';
 }

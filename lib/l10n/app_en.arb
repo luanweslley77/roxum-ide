@@ -221,5 +221,16 @@
       }
     }
   },
+  "importingFolder": "Importing folder...",
+  "importingFolderPercent": "Importing folder... {percent}%",
+  "@importingFolderPercent": {
+    "placeholders": {
+      "percent": {
+        "type": "int"
+      }
+    }
+  },
+  "folderImportCancelled": "Folder import cancelled",
+  "folderImported": "Folder imported",
   "openAction": "Open"
 }

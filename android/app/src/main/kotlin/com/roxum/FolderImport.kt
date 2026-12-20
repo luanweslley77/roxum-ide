@@ -30,7 +30,7 @@ internal sealed interface ImportResult {
  */
 internal class ImportRequest(
     val treeUri: Uri,
-    val onProgress: (Long, Long) -> Unit,
+    val onProgress: (String, Long, Long) -> Unit,
     val onResult: (ImportResult) -> Unit,
 ) {
     private val state = Any()
@@ -38,7 +38,7 @@ internal class ImportRequest(
 
     /** Replaced by the worker once the provider reports the selected folder's name. */
     @Volatile
-    var displayName = FolderImportNames.DEFAULT_TARGET
+    var displayName = ""
 
     @Volatile
     var cancelled = false
@@ -152,6 +152,9 @@ internal object FolderImporter {
             context,
             listOfNotNull(target.absolutePath, SafPaths.resolveLocalPath(request.treeUri)),
         ) ?: return ImportResult.Failed("This path is currently unavailable")
+        // Surface the folder's real name and an indeterminate bar while the
+        // size scan runs, before any byte-based progress exists.
+        request.emitProgress(0L, 0L)
 
         // Imports are serialized in this process; any staging tree here was
         // left by an import whose process died mid-flight.

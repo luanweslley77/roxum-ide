@@ -16,6 +16,7 @@ import 'package:flutter_archive/flutter_archive.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_web_auth_2/flutter_web_auth_2.dart';
 import 'package:percent_indicator/percent_indicator.dart';
+import 'package:roxum/utils/folder_import.dart';
 import 'package:roxum/utils/themes.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:http/http.dart' as http;
@@ -1588,15 +1589,20 @@ Future<File?> pickFile() async {
 
 Future<Directory?> pickDir() async {
   const MethodChannel saf = MethodChannel('roxum/saf');
+  FolderImport.ensureListening();
   final String? treeUri = await saf.invokeMethod<String>('pickSafDir');
 
   if (treeUri == null) return null;
 
-  final projectPath = await saf.invokeMethod<String>('importSafDir', {
-    'uri': treeUri,
-  });
-  if (projectPath == null) return null;
-  return Directory(projectPath);
+  try {
+    final projectPath = await saf.invokeMethod<String>('importSafDir', {
+      'uri': treeUri,
+    });
+    if (projectPath == null) return null;
+    return Directory(projectPath);
+  } finally {
+    FolderImport.clear();
+  }
 }
 
 Future<String?> selectDir({

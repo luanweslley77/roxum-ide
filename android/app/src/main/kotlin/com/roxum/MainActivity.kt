@@ -56,6 +56,7 @@ class MainActivity : FlutterActivity() {
     private val SYSTEM_UI_CHANNEL = "roxum/system_ui"
     private val GIT_CLONE_CHANNEL = "roxum/git_clone"
     private val PATH_ACCESS_CHANNEL = "roxum/path_access"
+    private val FOLDER_IMPORT_EVENTS_CHANNEL = "roxum/folder_import/events"
     private val PICK_DOCUMENT_REQUEST = 9001
     private val CLONE_NOTIFICATION_PERMISSION_REQUEST = 9002
 
@@ -72,7 +73,7 @@ class MainActivity : FlutterActivity() {
     private var pfdEventSink: EventChannel.EventSink? = null
     private val pendingOpenFiles = Collections.synchronizedList(mutableListOf<String>())
     private lateinit var splitInstallService: SplitInstallService
-    private var folderImportDialog: ProgressDialogHandle? = null
+    private var folderImportEventSink: EventChannel.EventSink? = null
     private var closing = false
 
     private data class ProgressDialogHandle(
@@ -350,6 +351,20 @@ class MainActivity : FlutterActivity() {
             override fun onCancel(arguments: Any?) = detachPathAccessVisibility()
         })
 
+        EventChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            FOLDER_IMPORT_EVENTS_CHANNEL,
+        ).setStreamHandler(object : EventChannel.StreamHandler {
+            override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+                folderImportEventSink = events
+                FolderImportService.activeSnapshot()?.let { events?.success(it) }
+            }
+
+            override fun onCancel(arguments: Any?) {
+                folderImportEventSink = null
+            }
+        })
+
         MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
             PATH_ACCESS_CHANNEL,
@@ -537,21 +552,21 @@ class MainActivity : FlutterActivity() {
                         return@setMethodCallHandler
                     }
                     requestNotificationPermissionForImport()
-                    val dialog = showProgressDialog("Importing folder...")
-                    folderImportDialog = dialog
                     val startError = FolderImportService.start(
                         context = this,
                         treeUri = Uri.parse(uriStr),
-                        onProgress = { copied, total ->
-                            if (!closing && folderImportDialog === dialog) {
-                                updateProgressDialog(dialog, "Importing folder...", copied, total)
-                            }
+                        onProgress = { name, copied, total ->
+                            sendFolderImportEvent(
+                                mapOf(
+                                    "state" to "running",
+                                    "name" to name,
+                                    "copied" to copied,
+                                    "total" to total,
+                                ),
+                            )
                         },
                         onResult = { outcome ->
-                            if (folderImportDialog === dialog) {
-                                dismissProgressDialog(dialog)
-                                folderImportDialog = null
-                            }
+                            sendFolderImportEvent(mapOf("state" to "done"))
                             // The Dart isolate dies with the activity; a result
                             // cancelled by closing the app has nowhere to go.
                             if (!closing && !isDestroyed) {
@@ -560,7 +575,8 @@ class MainActivity : FlutterActivity() {
                                         is ImportResult.Imported -> result.success(outcome.path)
                                         is ImportResult.Failed ->
                                             result.error("IMPORT_FAILED", outcome.message, null)
-                                        ImportResult.Cancelled -> result.success(null)
+                                        ImportResult.Cancelled ->
+                                            result.error("IMPORT_CANCELLED", "Folder import cancelled", null)
                                     }
                                 } catch (e: RuntimeException) {
                                     Log.w(TAG, "Could not answer folder import", e)
@@ -569,12 +585,17 @@ class MainActivity : FlutterActivity() {
                         },
                     )
                     if (startError != null) {
-                        if (folderImportDialog === dialog) {
-                            dismissProgressDialog(dialog)
-                            folderImportDialog = null
-                        }
                         result.error("IMPORT_FAILED", startError, null)
+                    } else {
+                        sendFolderImportEvent(
+                            mapOf("state" to "running", "name" to "", "copied" to 0L, "total" to 0L),
+                        )
                     }
+                }
+
+                "cancelFolderImport" -> {
+                    FolderImportService.abort()
+                    result.success(null)
                 }
 
                 "syncImportedItem" -> {
@@ -695,8 +716,7 @@ class MainActivity : FlutterActivity() {
         }
         splitInstallService.unregisterListener()
         pfdEventSink = null
-        folderImportDialog?.let { dismissProgressDialog(it) }
-        folderImportDialog = null
+        folderImportEventSink = null
         // Folder imports belong to the open app: closing the activity cancels
         // the copy and removes its staging tree instead of leaving a background
         // import with no caller to return the path to.
@@ -730,6 +750,14 @@ class MainActivity : FlutterActivity() {
         // blocked in system settings.
         val channel = manager.getNotificationChannel(GitCloneService.CHANNEL_ID)
         return channel == null || channel.importance != NotificationManager.IMPORTANCE_NONE
+    }
+
+    private fun sendFolderImportEvent(event: Map<String, Any?>) {
+        try {
+            folderImportEventSink?.success(event)
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "Could not deliver folder import event", e)
+        }
     }
 
     private fun requestNotificationPermissionForImport() {

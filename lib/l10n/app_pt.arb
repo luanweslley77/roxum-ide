@@ -207,5 +207,9 @@
   "turnOnNotifications": "Ativar",
   "cloneCancelled": "Clone cancelado",
   "cloneCompleted": "Repositório clonado: {name}",
+  "importingFolder": "Importando pasta...",
+  "importingFolderPercent": "Importando pasta... {percent}%",
+  "folderImportCancelled": "Importação de pasta cancelada",
+  "folderImported": "Pasta importada",
   "openAction": "Abrir"
 }
