@@ -13,6 +13,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Log
 import kotlin.math.roundToInt
 
@@ -20,14 +21,17 @@ import kotlin.math.roundToInt
 class GitCloneService : Service() {
     companion object {
         private const val TAG = "GitCloneService"
-        private const val CHANNEL_ID = "roxum_git_clone"
+        internal const val CHANNEL_ID = "roxum_git_clone"
         private const val NOTIFICATION_ID = 1748
         private const val EXTRA_ID = "cloneId"
+        private const val ACTION_CANCEL = "com.roxum.action.CANCEL_CLONE"
+        private const val ACTION_REFRESH = "com.roxum.action.REFRESH_CLONE_NOTIFICATION"
         private const val DEFAULT_REPOSITORY = "repository"
         private const val WAKE_LOCK_TIMEOUT_MS = 7 * 60 * 60 * 1000L
         // Roxum's per-clone limit, including time with the UI visible.
         // Android's shared background budget is handled separately by onTimeout.
         private const val CLONE_TIMEOUT_MS = 6 * 60 * 60 * 1000L
+        private const val NOTIFICATION_UPDATE_INTERVAL_MS = 500L
         private const val UNAVAILABLE = "git clone stopped: the background service is unavailable"
         private const val INTERRUPTED = "git clone stopped: background execution ended"
         private val main = Handler(Looper.getMainLooper())
@@ -69,6 +73,17 @@ class GitCloneService : Service() {
             return true
         }
 
+        internal fun refreshNotification(context: Context) {
+            if (active == null) return
+            try {
+                context.startService(
+                    Intent(context, GitCloneService::class.java).setAction(ACTION_REFRESH),
+                )
+            } catch (_: RuntimeException) {
+                // The service may be gone; the next progress update covers it.
+            }
+        }
+
         private fun finish(clone: GitClone, result: CloneResult) {
             if (active !== clone) return
             active = null
@@ -78,6 +93,8 @@ class GitCloneService : Service() {
 
     private var session: GitClone? = null
     private var wakeLock: PowerManager.WakeLock? = null
+    private var lastNotifiedPercent = -1
+    private var lastNotificationAt = 0L
     private val timeLimit = Runnable {
         session?.cancel(CloneResult.Failed("git clone stopped: the clone did not finish in time"))
     }
@@ -85,6 +102,19 @@ class GitCloneService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_CANCEL) {
+            if (!cancelCurrent()) stopSelfResult(startId)
+            return START_NOT_STICKY
+        }
+        if (intent?.action == ACTION_REFRESH) {
+            val current = session
+            if (current != null) {
+                notifyProgress(current, lastNotifiedPercent.takeIf { it >= 0 })
+            } else if (active == null) {
+                stopSelfResult(startId)
+            }
+            return START_NOT_STICKY
+        }
         val clone = active?.takeIf { it.id == intent?.getStringExtra(EXTRA_ID) }
         try {
             createNotificationChannel()
@@ -101,6 +131,8 @@ class GitCloneService : Service() {
             if (clone.started) return START_NOT_STICKY
             acquireWakeLock()
             session = clone
+            lastNotifiedPercent = -1
+            lastNotificationAt = 0L
             main.postDelayed(timeLimit, CLONE_TIMEOUT_MS)
             Thread({
                 val result = clone.run(applicationContext) { value ->
@@ -150,9 +182,26 @@ class GitCloneService : Service() {
         // Renew while the clone is alive: the fixed timeout is only a backstop
         // for a clone that was abandoned.
         wakeLock?.acquire(WAKE_LOCK_TIMEOUT_MS)
+        val current = session ?: return
+        val percent = (value * 100).roundToInt().coerceIn(0, 100)
+        if (percent == lastNotifiedPercent) return
+        val now = SystemClock.uptimeMillis()
+        // Git reports progress many times per second; Android drops updates
+        // above its notification rate limit, so keep at most two per second.
+        if (lastNotifiedPercent >= 0 &&
+            now - lastNotificationAt < NOTIFICATION_UPDATE_INTERVAL_MS
+        ) {
+            return
+        }
+        lastNotifiedPercent = percent
+        lastNotificationAt = now
+        notifyProgress(current, percent)
+    }
+
+    private fun notifyProgress(clone: GitClone, percent: Int?) {
         try {
             val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            manager.notify(NOTIFICATION_ID, buildNotification(session?.repository, value))
+            manager.notify(NOTIFICATION_ID, buildNotification(clone.repository, percent))
         } catch (e: RuntimeException) {
             Log.w(TAG, "Could not update clone notification", e)
         }
@@ -177,18 +226,47 @@ class GitCloneService : Service() {
         false
     }
 
-    private fun buildNotification(repository: String?, progress: Double? = null): Notification {
+    private fun cancelCurrent(): Boolean {
+        val clone = session ?: active ?: return false
+        if (clone.cancel(CloneResult.Cancelled) && !clone.started) {
+            finish(clone, CloneResult.Cancelled)
+        }
+        return true
+    }
+
+    private fun cancelCloneIntent(): PendingIntent = PendingIntent.getService(
+        this,
+        1,
+        Intent(this, GitCloneService::class.java).setAction(ACTION_CANCEL),
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+    )
+
+    private fun buildNotification(repository: String?, percent: Int? = null): Notification {
+        val name = repository ?: DEFAULT_REPOSITORY
         val builder = Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_git_clone_notification)
             .setContentTitle(getString(R.string.git_clone_notification_title))
-            .setContentText(repository ?: DEFAULT_REPOSITORY)
+            .setContentText(
+                if (percent != null) {
+                    getString(R.string.git_clone_notification_progress, name, percent)
+                } else {
+                    name
+                },
+            )
             .setContentIntent(openAppIntent())
+            .addAction(
+                R.drawable.ic_git_clone_cancel,
+                getString(R.string.git_clone_notification_cancel),
+                cancelCloneIntent(),
+            )
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setShowWhen(false)
             .setCategory(Notification.CATEGORY_PROGRESS)
-        if (progress != null) {
-            builder.setProgress(100, (progress * 100).roundToInt().coerceIn(0, 100), false)
+        if (percent != null) {
+            builder.setProgress(100, percent, false)
+        } else {
+            builder.setProgress(0, 0, true)
         }
         return builder.build()
     }

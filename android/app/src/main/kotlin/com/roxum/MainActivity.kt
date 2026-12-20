@@ -2,7 +2,9 @@ package com.roxum
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.NotificationManager
 import android.Manifest
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
@@ -14,6 +16,7 @@ import android.os.Bundle
 import android.os.Environment
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
+import android.provider.Settings
 import android.util.Log
 import android.view.MotionEvent
 import android.view.Surface
@@ -65,6 +68,7 @@ class MainActivity : FlutterActivity() {
     private val applyNavigation = Runnable { applyImmersiveNavigation() }
 
     private var pendingSafResult: MethodChannel.Result? = null
+    private var pendingNotificationPermissionResult: MethodChannel.Result? = null
     private var cloneProgressSink: ((String, Double) -> Unit)? = null
     private var pfdEventSink: EventChannel.EventSink? = null
     private val pendingOpenFiles = Collections.synchronizedList(mutableListOf<String>())
@@ -348,6 +352,13 @@ class MainActivity : FlutterActivity() {
             CLONE_CHANNEL,
         ).setMethodCallHandler { call, result ->
             when (call.method) {
+                "notificationsEnabled" -> result.success(notificationsEnabled())
+                "promptNotificationPermissionIfNew" ->
+                    promptNotificationPermissionIfNew(result)
+                "openNotificationSettings" -> {
+                    openNotificationSettings()
+                    result.success(null)
+                }
                 "clone" -> {
                     val id = call.argument<String>("id")
                     val location = call.argument<String>("location")
@@ -365,7 +376,6 @@ class MainActivity : FlutterActivity() {
                             }
                         }
                         GitCloneService.start(applicationContext, clone)
-                        requestNotificationPermissionIfNeeded()
                     }
                 }
                 "cancel" -> result.success(call.argument<String>("id")?.let(GitCloneService::cancel) ?: false)
@@ -651,6 +661,8 @@ class MainActivity : FlutterActivity() {
         detachCloneVisibility()
         cloneAccessLeases.forEach(CloneVisibility::release)
         cloneAccessLeases.clear()
+        pendingNotificationPermissionResult?.success(notificationsEnabled())
+        pendingNotificationPermissionResult = null
         super.onDestroy()
     }
 
@@ -667,15 +679,68 @@ class MainActivity : FlutterActivity() {
         cloneVisibilitySink = null
     }
 
-    private fun requestNotificationPermissionIfNeeded() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
+    private fun notificationsEnabled(): Boolean {
+        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        if (!manager.areNotificationsEnabled()) return false
+        // The app-level switch can be on while the clone channel itself is
+        // blocked in system settings.
+        val channel = manager.getNotificationChannel(GitCloneService.CHANNEL_ID)
+        return channel == null || channel.importance != NotificationManager.IMPORTANCE_NONE
+    }
+
+    private fun promptNotificationPermissionIfNew(result: MethodChannel.Result) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) ==
                 PackageManager.PERMISSION_GRANTED
         ) {
-            requestPermissions(
-                arrayOf(Manifest.permission.POST_NOTIFICATIONS),
-                NOTIFICATION_PERMISSION_REQUEST,
+            result.success(notificationsEnabled())
+            return
+        }
+        val prefs = getSharedPreferences("git_clone_permissions", Context.MODE_PRIVATE)
+        if (prefs.getBoolean("notification_prompted", false)) {
+            result.success(notificationsEnabled())
+            return
+        }
+        pendingNotificationPermissionResult?.success(notificationsEnabled())
+        pendingNotificationPermissionResult = result
+        requestPermissions(
+            arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+            NOTIFICATION_PERMISSION_REQUEST,
+        )
+    }
+
+    private fun openNotificationSettings() {
+        try {
+            startActivity(
+                Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                    .putExtra(Settings.EXTRA_APP_PACKAGE, packageName),
             )
+        } catch (_: ActivityNotFoundException) {
+            startActivity(
+                Intent(
+                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.fromParts("package", packageName, null),
+                ),
+            )
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == NOTIFICATION_PERMISSION_REQUEST) {
+            getSharedPreferences("git_clone_permissions", Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean("notification_prompted", true)
+                .apply()
+            val result = pendingNotificationPermissionResult
+            pendingNotificationPermissionResult = null
+            val enabled = notificationsEnabled()
+            result?.success(enabled)
+            if (enabled) GitCloneService.refreshNotification(applicationContext)
         }
     }
 
