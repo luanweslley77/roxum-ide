@@ -63,6 +63,7 @@ internal class GitClone(
         private val attemptName = Regex("attempt-(-1|\\d+)-[0-9a-f]{32}")
         private val legacyAttemptName = Regex("attempt-\\d{1,20}")
         private val credentials = Regex("^([a-zA-Z][\\w+.-]*://)?[^/]*@")
+        private val urlCredentials = Regex("([a-zA-Z][\\w+.-]*://)[^/\\s]*@")
         private val invisible = Regex("[\\p{Cc}\\p{Cf}]")
         private val phase = Regex("^(Compressing objects|Receiving objects|Resolving deltas):\\s+(\\d{1,3})%")
 
@@ -78,6 +79,16 @@ internal class GitClone(
             printf '%s\n' "${'$'}?"
             kill -KILL 0
         """.trimIndent()
+
+        private fun safeDetail(raw: String): String {
+            val cleaned =
+                raw.replace(urlCredentials, "$1").replace(invisible, "").trim().take(240)
+            return if (cleaned.isNotEmpty() && cleaned.last().isHighSurrogate()) {
+                cleaned.dropLast(1)
+            } else {
+                cleaned
+            }
+        }
 
         private fun bootCount(context: Context): Int = try {
             Settings.Global.getInt(context.contentResolver, Settings.Global.BOOT_COUNT, -1)
@@ -232,10 +243,19 @@ internal class GitClone(
                     cancelled -> CloneResult.Cancelled
                     else -> {
                         val checkout = attempt.resolve("checkout")
-                        val exit = runGit(context.applicationInfo, parent.toFile(), checkout, onProgress)
+                        val outcome = runGit(context.applicationInfo, parent.toFile(), checkout, onProgress)
+                        val exit = outcome.exitCode
                         when {
                             exit == null -> CloneResult.Failed("git clone stopped before git reported a result")
-                            exit != 0 -> CloneResult.Failed("git clone failed with exit code $exit")
+                            exit != 0 -> {
+                                val detail = outcome.detail
+                                if (detail.isNullOrBlank()) {
+                                    CloneResult.Failed("git clone failed with exit code $exit")
+                                } else {
+                                    Log.w(TAG, "git clone failed ($exit): $detail")
+                                    CloneResult.Failed("git clone failed: $detail")
+                                }
+                            }
                             cancelled -> CloneResult.Cancelled
                             compatibility -> fill(context, checkout, target)
                             else -> publish(context, checkout, target)
@@ -326,7 +346,9 @@ internal class GitClone(
         }
     }
 
-    private fun runGit(app: ApplicationInfo, parent: File, staging: Path, progress: (Double) -> Unit): Int? {
+    private data class GitRunResult(val exitCode: Int?, val detail: String?)
+
+    private fun runGit(app: ApplicationInfo, parent: File, staging: Path, progress: (Double) -> Unit): GitRunResult {
         val base = app.dataDir
         val bin = "$base/bin"
         val shared = ToolLibraryPath.resolve(app)
@@ -352,12 +374,26 @@ internal class GitClone(
         // Cancellation can happen during start(), before there was a pipe to close.
         if (cancelled) closeControl()
         try {
+            var detail: String? = null
+            var remoteDetail: String? = null
+            fun inspect(raw: String) {
+                val trimmed = raw.trim()
+                if (trimmed.isEmpty()) return
+                when {
+                    (trimmed.startsWith("fatal:") || trimmed.startsWith("error:")) &&
+                        detail == null -> detail = safeDetail(trimmed)
+                    trimmed.startsWith("remote:") && remoteDetail == null ->
+                        remoteDetail = safeDetail(trimmed)
+                }
+            }
             git.errorStream.bufferedReader().use { reader ->
                 val line = StringBuilder()
                 var lastPercent = 0
                 while (true) {
                     val char = reader.read()
                     if (char == -1 || char == '\r'.code || char == '\n'.code) {
+                        val text = line.toString()
+                        inspect(text)
                         val match = phase.find(line)
                         if (match != null) {
                             val fraction = match.groupValues[2].toInt().coerceAtMost(100) / 100.0
@@ -380,7 +416,10 @@ internal class GitClone(
                 }
             }
             val status = git.inputStream.bufferedReader().use { it.readLine()?.toIntOrNull() }
-            return status.takeIf { git.waitFor() == 137 } // Supervisor's deliberate SIGKILL.
+            return GitRunResult(
+                status.takeIf { git.waitFor() == 137 }, // Supervisor's deliberate SIGKILL.
+                detail ?: remoteDetail,
+            )
         } finally {
             closeControl()
             git.waitFor()
