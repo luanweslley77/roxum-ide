@@ -209,6 +209,8 @@
   "cloneCompleted": "Repositorio clonado: {name}",
   "importingFolder": "Importando carpeta...",
   "importingFolderPercent": "Importando carpeta... {percent}%",
+  "preparingFolderItems": "Preparando carpeta... {count} elementos",
+  "importingFolderBytes": "Importando carpeta... {size} · {items} elementos",
   "folderImportCancelled": "Importación de carpeta cancelada",
   "folderImported": "Carpeta importada",
   "openAction": "Abrir"

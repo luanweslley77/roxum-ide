@@ -209,6 +209,8 @@
   "cloneCompleted": "Dépôt cloné : {name}",
   "importingFolder": "Importation du dossier...",
   "importingFolderPercent": "Importation du dossier... {percent}%",
+  "preparingFolderItems": "Préparation du dossier... {count} éléments",
+  "importingFolderBytes": "Importation du dossier... {size} · {items} éléments",
   "folderImportCancelled": "Importation du dossier annulée",
   "folderImported": "Dossier importé",
   "openAction": "Ouvrir"

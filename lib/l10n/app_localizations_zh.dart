@@ -439,6 +439,16 @@ class AppLocalizationsZh extends AppLocalizations {
   }
 
   @override
+  String preparingFolderItems(int count) {
+    return '正在准备文件夹... $count 项';
+  }
+
+  @override
+  String importingFolderBytes(String size, int items) {
+    return '正在导入文件夹... $size · $items 项';
+  }
+
+  @override
   String get folderImportCancelled => '文件夹导入已取消';
 
   @override

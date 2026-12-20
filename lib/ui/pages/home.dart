@@ -318,9 +318,16 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
               ),
             ),
             title: Text(
-              percent == null
-                  ? l10n.importingFolder
-                  : l10n.importingFolderPercent(percent),
+              percent != null
+                  ? l10n.importingFolderPercent(percent)
+                  : activeImport.copying
+                  ? l10n.importingFolderBytes(
+                      formatShortBytes(activeImport.copiedBytes),
+                      activeImport.items,
+                    )
+                  : activeImport.items > 0
+                  ? l10n.preparingFolderItems(activeImport.items)
+                  : l10n.importingFolder,
               style: TextStyle(
                 color: titleColor,
                 fontWeight: isDark ? FontWeight.w300 : FontWeight.w400,

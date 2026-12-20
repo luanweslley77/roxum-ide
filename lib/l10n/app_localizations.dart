@@ -899,6 +899,18 @@ abstract class AppLocalizations {
   /// **'Importing folder... {percent}%'**
   String importingFolderPercent(int percent);
 
+  /// No description provided for @preparingFolderItems.
+  ///
+  /// In en, this message translates to:
+  /// **'Preparing folder... {count} items'**
+  String preparingFolderItems(int count);
+
+  /// No description provided for @importingFolderBytes.
+  ///
+  /// In en, this message translates to:
+  /// **'Importing folder... {size} · {items} items'**
+  String importingFolderBytes(String size, int items);
+
   /// No description provided for @folderImportCancelled.
   ///
   /// In en, this message translates to:

@@ -456,6 +456,16 @@ class AppLocalizationsPt extends AppLocalizations {
   }
 
   @override
+  String preparingFolderItems(int count) {
+    return 'Preparando pasta... $count itens';
+  }
+
+  @override
+  String importingFolderBytes(String size, int items) {
+    return 'Importando pasta... $size · $items itens';
+  }
+
+  @override
   String get folderImportCancelled => 'Importação de pasta cancelada';
 
   @override

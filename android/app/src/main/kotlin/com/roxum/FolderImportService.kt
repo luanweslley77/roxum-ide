@@ -14,6 +14,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.text.format.Formatter
 import android.util.Log
 import kotlin.math.roundToInt
 
@@ -30,7 +31,8 @@ class FolderImportService : Service() {
 
     companion object {
         private const val TAG = "FolderImportService"
-        private const val CHANNEL_ID = "roxum_folder_import"
+        private const val CHANNEL_ID = "roxum_folder_import_progress"
+        private const val LEGACY_CHANNEL_ID = "roxum_folder_import"
         private const val NOTIFICATION_ID = 1749
         private const val EXTRA_URI = "treeUri"
         private const val ACTION_CANCEL = "com.roxum.action.CANCEL_FOLDER_IMPORT"
@@ -41,17 +43,18 @@ class FolderImportService : Service() {
 
         private val main = Handler(Looper.getMainLooper())
         private var active: ImportRequest? = null
-        private var activeProgress: Pair<Long, Long>? = null
+        private var activeProgress: Triple<Long, Long, Long>? = null
 
         /** Current import state for a Flutter listener that attaches mid-run. */
         internal fun activeSnapshot(): Map<String, Any?>? {
             val request = active ?: return null
-            val (copied, total) = activeProgress ?: (0L to 0L)
+            val (copied, total, items) = activeProgress ?: Triple(0L, 0L, 0L)
             return mapOf(
                 "state" to "running",
                 "name" to request.displayName,
                 "copied" to copied,
                 "total" to total,
+                "items" to items,
             )
         }
 
@@ -64,7 +67,7 @@ class FolderImportService : Service() {
         internal fun start(
             context: Context,
             treeUri: Uri,
-            onProgress: (String, Long, Long) -> Unit,
+            onProgress: (String, Long, Long, Long) -> Unit,
             onResult: (ImportResult) -> Unit,
         ): String? {
             if (active != null) return "Another folder import is already running"
@@ -192,10 +195,10 @@ class FolderImportService : Service() {
         request.watchdog = watchdog
         main.postDelayed(watchdog, MAX_IMPORT_MS)
 
-        request.reportProgress = { copied, total ->
+        request.reportProgress = { copied, total, items ->
             main.post {
                 if (active === request && !request.cancelled) {
-                    onProgress(request, copied, total)
+                    onProgress(request, copied, total, items)
                 }
             }
         }
@@ -261,11 +264,16 @@ class FolderImportService : Service() {
         super.onDestroy()
     }
 
-    private fun onProgress(request: ImportRequest, copied: Long, total: Long) {
+    private fun onProgress(
+        request: ImportRequest,
+        copied: Long,
+        total: Long,
+        items: Long,
+    ) {
         wakeLock?.acquire(WAKE_LOCK_TIMEOUT_MS)
-        activeProgress = copied to total
+        activeProgress = Triple(copied, total, items)
         try {
-            request.onProgress(request.displayName, copied, total)
+            request.onProgress(request.displayName, copied, total, items)
         } catch (e: Throwable) {
             Log.w(TAG, "Folder import progress callback failed", e)
         }
@@ -276,7 +284,16 @@ class FolderImportService : Service() {
         }
         try {
             val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            manager.notify(NOTIFICATION_ID, buildNotification(request.displayName, progress))
+            manager.notify(
+                NOTIFICATION_ID,
+                buildNotification(
+                    name = request.displayName,
+                    progress = progress,
+                    items = items,
+                    copied = copied,
+                    copying = total < 0L,
+                ),
+            )
         } catch (e: RuntimeException) {
             Log.w(TAG, "Could not update folder import notification", e)
         }
@@ -305,13 +322,28 @@ class FolderImportService : Service() {
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
     )
 
-    private fun buildNotification(name: String, progress: Double?): Notification {
+    private fun buildNotification(
+        name: String,
+        progress: Double?,
+        items: Long = 0L,
+        copied: Long = 0L,
+        copying: Boolean = false,
+    ): Notification {
         val percent = progress?.let { (it * 100).roundToInt().coerceIn(0, 100) }
         val displayName = name.ifBlank { getString(R.string.folder_import_notification_preparing) }
-        val content = if (percent != null) {
-            getString(R.string.folder_import_notification_progress, displayName, percent)
-        } else {
-            displayName
+        val content = when {
+            percent != null ->
+                getString(R.string.folder_import_notification_progress, displayName, percent)
+            copying ->
+                getString(
+                    R.string.folder_import_notification_copying_progress,
+                    displayName,
+                    Formatter.formatShortFileSize(this, copied),
+                    items,
+                )
+            items > 0L ->
+                getString(R.string.folder_import_notification_preparing_progress, displayName, items)
+            else -> displayName
         }
         val builder = Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_background_progress_notification)
@@ -319,7 +351,7 @@ class FolderImportService : Service() {
             .setContentText(content)
             .setContentIntent(openAppIntent())
             .addAction(
-                R.drawable.ic_git_clone_cancel,
+                R.drawable.ic_background_cancel,
                 getString(R.string.folder_import_notification_cancel),
                 cancelImportIntent(),
             )
@@ -351,15 +383,24 @@ class FolderImportService : Service() {
 
     private fun createNotificationChannel() {
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        // The first version of this channel was IMPORTANCE_LOW, which Android
+        // grouped under silent notifications; keep progress visible in the
+        // normal shade instead. A new id is required because an existing
+        // channel keeps its importance until the user changes it.
+        if (manager.getNotificationChannel(LEGACY_CHANNEL_ID) != null) {
+            manager.deleteNotificationChannel(LEGACY_CHANNEL_ID)
+        }
         if (manager.getNotificationChannel(CHANNEL_ID) != null) return
         manager.createNotificationChannel(
             NotificationChannel(
                 CHANNEL_ID,
                 getString(R.string.folder_import_channel_name),
-                NotificationManager.IMPORTANCE_LOW,
+                NotificationManager.IMPORTANCE_DEFAULT,
             ).apply {
                 description = getString(R.string.folder_import_channel_description)
                 setShowBadge(false)
+                setSound(null, null)
+                enableVibration(false)
             },
         )
     }

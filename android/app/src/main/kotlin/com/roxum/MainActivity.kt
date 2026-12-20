@@ -555,13 +555,14 @@ class MainActivity : FlutterActivity() {
                     val startError = FolderImportService.start(
                         context = this,
                         treeUri = Uri.parse(uriStr),
-                        onProgress = { name, copied, total ->
+                        onProgress = { name, copied, total, items ->
                             sendFolderImportEvent(
                                 mapOf(
                                     "state" to "running",
                                     "name" to name,
                                     "copied" to copied,
                                     "total" to total,
+                                    "items" to items,
                                 ),
                             )
                         },
@@ -588,7 +589,13 @@ class MainActivity : FlutterActivity() {
                         result.error("IMPORT_FAILED", startError, null)
                     } else {
                         sendFolderImportEvent(
-                            mapOf("state" to "running", "name" to "", "copied" to 0L, "total" to 0L),
+                            mapOf(
+                                "state" to "running",
+                                "name" to "",
+                                "copied" to 0L,
+                                "total" to 0L,
+                                "items" to 0L,
+                            ),
                         )
                     }
                 }

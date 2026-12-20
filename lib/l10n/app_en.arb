@@ -230,6 +230,25 @@
       }
     }
   },
+  "preparingFolderItems": "Preparing folder... {count} items",
+  "@preparingFolderItems": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "importingFolderBytes": "Importing folder... {size} · {items} items",
+  "@importingFolderBytes": {
+    "placeholders": {
+      "size": {
+        "type": "String"
+      },
+      "items": {
+        "type": "int"
+      }
+    }
+  },
   "folderImportCancelled": "Folder import cancelled",
   "folderImported": "Folder imported",
   "openAction": "Open"

@@ -456,6 +456,16 @@ class AppLocalizationsFr extends AppLocalizations {
   }
 
   @override
+  String preparingFolderItems(int count) {
+    return 'Préparation du dossier... $count éléments';
+  }
+
+  @override
+  String importingFolderBytes(String size, int items) {
+    return 'Importation du dossier... $size · $items éléments';
+  }
+
+  @override
   String get folderImportCancelled => 'Importation du dossier annulée';
 
   @override

@@ -457,6 +457,16 @@ class AppLocalizationsEs extends AppLocalizations {
   }
 
   @override
+  String preparingFolderItems(int count) {
+    return 'Preparando carpeta... $count elementos';
+  }
+
+  @override
+  String importingFolderBytes(String size, int items) {
+    return 'Importando carpeta... $size · $items elementos';
+  }
+
+  @override
   String get folderImportCancelled => 'Importación de carpeta cancelada';
 
   @override
