@@ -59,7 +59,7 @@ class MainActivity : FlutterActivity() {
     private val GIT_CLONE_CHANNEL = "roxum/git_clone"
     private val PATH_ACCESS_CHANNEL = "roxum/path_access"
     private val PICK_DOCUMENT_REQUEST = 9001
-    private val NOTIFICATION_PERMISSION_REQUEST = 9002
+    private val CLONE_NOTIFICATION_PERMISSION_REQUEST = 9002
 
     private var immersiveNavigationEnabled = false
     private var imeVisible = false
@@ -69,7 +69,7 @@ class MainActivity : FlutterActivity() {
     private val applyNavigation = Runnable { applyImmersiveNavigation() }
 
     private var pendingSafResult: MethodChannel.Result? = null
-    private var pendingNotificationPermissionResult: MethodChannel.Result? = null
+    private var cloneNotificationPermissionResult: MethodChannel.Result? = null
     private var cloneProgressSink: ((String, Double) -> Unit)? = null
     private var pfdEventSink: EventChannel.EventSink? = null
     private val pendingOpenFiles = Collections.synchronizedList(mutableListOf<String>())
@@ -386,7 +386,7 @@ class MainActivity : FlutterActivity() {
             GIT_CLONE_CHANNEL,
         ).setMethodCallHandler { call, result ->
             when (call.method) {
-                "notificationsEnabled" -> result.success(notificationsEnabled())
+                "notificationsEnabled" -> result.success(cloneNotificationsEnabled())
                 "activeClone" -> result.success(GitCloneService.activeInfo())
                 "promptNotificationPermissionIfNew" ->
                     promptNotificationPermissionIfNew(result)
@@ -673,8 +673,8 @@ class MainActivity : FlutterActivity() {
         detachPathAccessVisibility()
         pathAccessLeases.forEach(PathAccess::release)
         pathAccessLeases.clear()
-        pendingNotificationPermissionResult?.success(notificationsEnabled())
-        pendingNotificationPermissionResult = null
+        cloneNotificationPermissionResult?.success(cloneNotificationsEnabled())
+        cloneNotificationPermissionResult = null
         super.onDestroy()
     }
 
@@ -691,7 +691,7 @@ class MainActivity : FlutterActivity() {
         pathAccessVisibilitySink = null
     }
 
-    private fun notificationsEnabled(): Boolean {
+    private fun cloneNotificationsEnabled(): Boolean {
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         if (!manager.areNotificationsEnabled()) return false
         // The app-level switch can be on while the clone channel itself is
@@ -705,19 +705,19 @@ class MainActivity : FlutterActivity() {
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) ==
                 PackageManager.PERMISSION_GRANTED
         ) {
-            result.success(notificationsEnabled())
+            result.success(cloneNotificationsEnabled())
             return
         }
         val prefs = getSharedPreferences("git_clone_permissions", Context.MODE_PRIVATE)
         if (prefs.getBoolean("notification_prompted", false)) {
-            result.success(notificationsEnabled())
+            result.success(cloneNotificationsEnabled())
             return
         }
-        pendingNotificationPermissionResult?.success(notificationsEnabled())
-        pendingNotificationPermissionResult = result
+        cloneNotificationPermissionResult?.success(cloneNotificationsEnabled())
+        cloneNotificationPermissionResult = result
         requestPermissions(
             arrayOf(Manifest.permission.POST_NOTIFICATIONS),
-            NOTIFICATION_PERMISSION_REQUEST,
+            CLONE_NOTIFICATION_PERMISSION_REQUEST,
         )
     }
 
@@ -743,14 +743,14 @@ class MainActivity : FlutterActivity() {
         grantResults: IntArray,
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == NOTIFICATION_PERMISSION_REQUEST) {
+        if (requestCode == CLONE_NOTIFICATION_PERMISSION_REQUEST) {
             getSharedPreferences("git_clone_permissions", Context.MODE_PRIVATE)
                 .edit()
                 .putBoolean("notification_prompted", true)
                 .apply()
-            val result = pendingNotificationPermissionResult
-            pendingNotificationPermissionResult = null
-            val enabled = notificationsEnabled()
+            val result = cloneNotificationPermissionResult
+            cloneNotificationPermissionResult = null
+            val enabled = cloneNotificationsEnabled()
             result?.success(enabled)
             if (enabled) GitCloneService.refreshNotification(applicationContext)
         }
@@ -808,12 +808,12 @@ class MainActivity : FlutterActivity() {
 
     private fun acquireSafPathLease(uri: Uri, vararg paths: String): Int =
         PathAccess.acquire(applicationContext, paths.toList() + listOfNotNull(SafPaths.resolveLocalPath(uri)))
-            ?: throw IllegalStateException("This path is currently unavailable")
+            ?: throw IllegalStateException("This path is currently unavailable.")
 
     private fun exportSafFile(treeUri: Uri, name: String, bytes: ByteArray): String {
         val target = SafPaths.resolveLocalPath(treeUri)?.let { File(it, name).path }
         val lease = PathAccess.acquire(applicationContext, listOfNotNull(target))
-            ?: throw IllegalStateException("This path is currently unavailable")
+            ?: throw IllegalStateException("This path is currently unavailable.")
         try {
             val tree = DocumentFile.fromTreeUri(this, treeUri)
                 ?: throw IllegalArgumentException("Invalid SAF tree URI")
