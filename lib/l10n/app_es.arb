@@ -201,5 +201,11 @@
     }
   },
   "modelNameAsPerProviderApi": "nombre del modelo según la API del proveedor",
-  "apiEndpointPlaceholder": "https://api.example.com/v1/chat/completions"
+  "apiEndpointPlaceholder": "https://api.example.com/v1/chat/completions",
+  "cloningRepositoryName": "Clonando {name}",
+  "cloneNotificationsOff": "Las notificaciones están desactivadas. El clon sigue ejecutándose en Roxum.",
+  "turnOnNotifications": "Activar",
+  "cloneCancelled": "Clonación cancelada",
+  "cloneCompleted": "Repositorio clonado: {name}",
+  "openAction": "Abrir"
 }

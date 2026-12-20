@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:math';
 
@@ -41,9 +42,22 @@ class CloneResult {
 
 /// One native clone request. Null is the result of an accepted cancellation.
 class GitClone {
-  GitClone(String location, String url, void Function(double) onProgress) {
+  GitClone(
+    String location,
+    String url,
+    void Function(double) onProgress, {
+    String? name,
+    String? source,
+  })  : displayName = _displayName(name, url),
+        source = source ?? url {
     result = _start(location, url, onProgress);
   }
+
+  /// Human-readable repository name used by progress surfaces.
+  final String displayName;
+
+  /// Stable identifier for matching UI against this clone (the repository URL).
+  final String source;
 
   static const _channel = MethodChannel('roxum/git_clone');
   static final _progress = const EventChannel('roxum/git_clone/progress')
@@ -51,6 +65,72 @@ class GitClone {
   static final _random = Random.secure();
   static final _blocked = ValueNotifier<List<String>>([]);
   static ValueListenable<List<String>> get visibility => _blocked;
+
+  /// The clone currently running in the native service, if any.
+  static final ValueNotifier<GitClone?> active = ValueNotifier<GitClone?>(null);
+
+  /// Progress of this clone in the range 0..1, or null before the first report.
+  final ValueNotifier<double?> progress = ValueNotifier<double?>(null);
+
+  /// Whether notifications are enabled for the app, or null before it is known.
+  static final ValueNotifier<bool?> notificationsEnabled =
+      ValueNotifier<bool?>(null);
+
+  static String _displayName(String? name, String url) {
+    final typed = name?.trim();
+    if (typed != null && typed.isNotEmpty) return typed;
+    var cleaned = url.replaceFirstMapped(
+      RegExp(r'^([a-zA-Z][\w+.-]*://)?[^/]*@'),
+      (match) => match.group(1) ?? '',
+    );
+    cleaned = cleaned.split('#').first.split('?').first;
+    cleaned = cleaned.replaceFirst(RegExp(r'[/:]+$'), '');
+    final parts = cleaned.split(RegExp(r'[:/]'));
+    var repository = parts.last;
+    if (repository.endsWith('.git')) {
+      repository = repository.substring(0, repository.length - 4);
+    }
+    return repository.isEmpty ? 'repository' : repository;
+  }
+
+  static Future<void> refreshNotificationsEnabled() async {
+    if (!Platform.isAndroid) return;
+    try {
+      final enabled = await _channel.invokeMethod<bool>('notificationsEnabled');
+      if (enabled != null) notificationsEnabled.value = enabled;
+    } on MissingPluginException {
+      notificationsEnabled.value = true;
+    } on PlatformException catch (e) {
+      debugPrint('Could not read notification state: ${e.message}');
+    }
+  }
+
+  /// Asks for notification permission the first time only; later calls just
+  /// report the current state so Android does not silently ignore the request.
+  static Future<void> promptNotificationPermissionIfNew() async {
+    if (!Platform.isAndroid) return;
+    try {
+      final enabled = await _channel.invokeMethod<bool>(
+        'promptNotificationPermissionIfNew',
+      );
+      if (enabled != null) notificationsEnabled.value = enabled;
+    } on MissingPluginException {
+      notificationsEnabled.value = true;
+    } on PlatformException catch (e) {
+      debugPrint('Could not request notification permission: ${e.message}');
+    }
+  }
+
+  static Future<void> openNotificationSettings() async {
+    if (!Platform.isAndroid) return;
+    try {
+      await _channel.invokeMethod<void>('openNotificationSettings');
+    } on MissingPluginException {
+      // No native notification settings channel.
+    } on PlatformException catch (e) {
+      debugPrint('Could not open notification settings: ${e.message}');
+    }
+  }
 
   static Future<void> watchVisibility() async {
     if (!Platform.isAndroid) return;
@@ -130,23 +210,37 @@ class GitClone {
     String url,
     void Function(double) onProgress,
   ) async {
+    if (active.value != null) {
+      throw PlatformException(
+        code: 'CLONE_FAILED',
+        message: 'Another clone is already running',
+      );
+    }
+    active.value = this;
+    progress.value = null;
     final subscription = _progress.listen((event) {
       if (event is Map && event['id'] == _id) {
-        onProgress(event['progress'] as double);
+        final value = (event['progress'] as num).toDouble().clamp(0.0, 1.0);
+        progress.value = value;
+        onProgress(value);
       }
     }, onError: (Object _) => debugPrint('Clone progress is unavailable'));
     try {
-      final response = await _channel.invokeMapMethod<String, dynamic>(
+      final cloneCall = _channel.invokeMapMethod<String, dynamic>(
         'clone',
         {'id': _id, 'location': location, 'url': url},
       );
+      unawaited(promptNotificationPermissionIfNew());
+      final response = await cloneCall;
       if (response == null) return null;
+      progress.value = 1.0;
       return CloneResult(
         path: response['path'] as String,
         existing: response['existing'] as bool,
       );
     } finally {
       await subscription.cancel();
+      if (identical(active.value, this)) active.value = null;
     }
   }
 }

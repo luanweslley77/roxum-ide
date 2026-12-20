@@ -410,4 +410,26 @@ class AppLocalizationsZh extends AppLocalizations {
   @override
   String get apiEndpointPlaceholder =>
       'https://api.example.com/v1/chat/completions';
+
+  @override
+  String cloningRepositoryName(String name) {
+    return '正在克隆 $name';
+  }
+
+  @override
+  String get cloneNotificationsOff => '通知已关闭。克隆仍在 Roxum 中继续运行。';
+
+  @override
+  String get turnOnNotifications => '开启';
+
+  @override
+  String get cloneCancelled => '克隆已取消';
+
+  @override
+  String cloneCompleted(String name) {
+    return '仓库已克隆：$name';
+  }
+
+  @override
+  String get openAction => '打开';
 }

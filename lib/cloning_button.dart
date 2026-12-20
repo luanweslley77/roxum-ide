@@ -1,4 +1,5 @@
 import 'package:material_ui/material_ui.dart';
+import 'package:roxum/ui/widgets/clone_status.dart';
 
 class CloningButton extends StatefulWidget {
   const CloningButton({
@@ -18,7 +19,7 @@ class CloningButton extends StatefulWidget {
 
 class _CloningButtonState extends State<CloningButton> {
   bool _cloning = false;
-  double _progress = 0.0;
+  double? _progress;
 
   void _setProgress(double progress) {
     if (!mounted) return;
@@ -29,36 +30,43 @@ class _CloningButtonState extends State<CloningButton> {
     if (_cloning) return;
     setState(() {
       _cloning = true;
-      _progress = 0.0;
+      _progress = null;
     });
     try {
       await widget.onStart(_setProgress);
     } finally {
-      if (mounted) setState(() => _cloning = false);
+      if (mounted) {
+        setState(() {
+          _cloning = false;
+          _progress = null;
+        });
+      }
     }
   }
 
   @override
   Widget build(BuildContext context) {
-    final percentage = (_progress * 100).round();
+    final rawStyle = widget.style;
+    final foreground =
+        rawStyle?.foregroundColor?.resolve(const <WidgetState>{}) ??
+            Theme.of(context).colorScheme.primary;
+    final background =
+        rawStyle?.backgroundColor?.resolve(const <WidgetState>{});
+    // Keep the button filled while it is cloning instead of falling back to
+    // the default grey disabled style, which hid the percentage text.
+    final busyStyle = _cloning && rawStyle != null
+        ? rawStyle.copyWith(
+            backgroundColor: background == null
+                ? rawStyle.backgroundColor
+                : WidgetStatePropertyAll<Color?>(background),
+            foregroundColor: WidgetStatePropertyAll<Color?>(foreground),
+          )
+        : rawStyle;
     return ElevatedButton(
       onPressed: _cloning ? null : _start,
-      style: widget.style,
+      style: busyStyle,
       child: _cloning
-          ? Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                SizedBox.square(
-                  dimension: 16,
-                  child: CircularProgressIndicator(
-                    value: _progress,
-                    strokeWidth: 2,
-                  ),
-                ),
-                const SizedBox(width: 10),
-                Text('$percentage%'),
-              ],
-            )
+          ? CloneProgressContent(progress: _progress, foreground: foreground)
           : widget.idleChild,
     );
   }
