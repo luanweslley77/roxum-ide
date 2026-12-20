@@ -1,6 +1,7 @@
 package com.roxum
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Test
 
@@ -42,9 +43,11 @@ class GitCloneTest {
     @Test
     fun `recognizes current and legacy clone attempt directories`() {
         val hex = "0123456789abcdef0123456789abcdef"
-        assertEquals(GitClone.AttemptDir(42), GitClone.parseAttemptDir("attempt-42-$hex"))
-        assertEquals(GitClone.AttemptDir(null), GitClone.parseAttemptDir("attempt--1-$hex"))
-        assertEquals(GitClone.AttemptDir(null), GitClone.parseAttemptDir("attempt-12345"))
+        assertEquals(42, GitClone.parseAttemptDir("attempt-42-$hex")?.stampedBoot)
+        assertNull(GitClone.parseAttemptDir("attempt--1-$hex")?.stampedBoot)
+        assertNotNull(GitClone.parseAttemptDir("attempt--1-$hex"))
+        assertNotNull(GitClone.parseAttemptDir("attempt-12345"))
+        assertNull(GitClone.parseAttemptDir("attempt-12345")?.stampedBoot)
         assertNull(GitClone.parseAttemptDir("checkout"))
         assertNull(GitClone.parseAttemptDir("attempt-abc"))
     }
