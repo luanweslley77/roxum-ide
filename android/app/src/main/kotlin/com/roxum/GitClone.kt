@@ -8,16 +8,11 @@ import android.system.OsConstants
 import android.util.Log
 import androidx.annotation.Keep
 import java.io.File
-import java.io.IOException
 import java.io.OutputStream
 import java.nio.file.FileAlreadyExistsException
-import java.nio.file.FileVisitResult
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
-import java.nio.file.NoSuchFileException
 import java.nio.file.Path
-import java.nio.file.SimpleFileVisitor
-import java.nio.file.attribute.BasicFileAttributes
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.roundToInt
@@ -57,7 +52,28 @@ internal class GitClone(
             kill -KILL 0
         """.trimIndent()
 
-        private fun safeDetail(raw: String): String {
+        internal fun rawRepositoryName(url: String): String {
+            val base = url.replaceFirst(credentials, "$1")
+                .substringBefore('#').substringBefore('?').trimEnd('/', ':')
+                .substringAfterLast('/').substringAfterLast(':')
+            return if (base.endsWith(".git", ignoreCase = true)) base.dropLast(4) else base
+        }
+
+        internal fun displayRepositoryName(url: String): String? {
+            val raw = rawRepositoryName(url)
+            val valid = raw.takeIf {
+                it.isNotEmpty() && it != "." && it != ".." &&
+                    !it.equals(STAGING_NAME, ignoreCase = true) &&
+                    '\\' !in it && '\u0000' !in it
+            } ?: return null
+            val cleaned = valid.replace(invisible, "")
+            return cleaned.substring(
+                0,
+                cleaned.offsetByCodePoints(0, minOf(cleaned.codePointCount(0, cleaned.length), 60)),
+            ).ifEmpty { "repository" }
+        }
+
+        internal fun safeDetail(raw: String): String {
             val cleaned =
                 raw.replace(urlCredentials, "$1").replace(invisible, "").trim().take(240)
             return if (cleaned.isNotEmpty() && cleaned.last().isHighSurrogate()) {
@@ -67,79 +83,77 @@ internal class GitClone(
             }
         }
 
+        internal fun parseProgressPercent(line: CharSequence): Int? {
+            val match = phase.find(line) ?: return null
+            val fraction = match.groupValues[2].toInt().coerceAtMost(100) / 100.0
+            val value = when (match.groupValues[1]) {
+                "Compressing objects" -> fraction * 0.10
+                "Resolving deltas" -> 0.90 + fraction * 0.10
+                else -> 0.10 + fraction * 0.80
+            }
+            return (value * 100).roundToInt().coerceAtMost(99)
+        }
+
         private fun bootCount(context: Context): Int = try {
             Settings.Global.getInt(context.contentResolver, Settings.Global.BOOT_COUNT, -1)
         } catch (_: SecurityException) {
             -1
         }
 
+        /**
+         * Parses a staging directory name. Returns null when [name] is not an
+         * attempt directory; otherwise returns the stamped boot count (or null
+         * for legacy / `-1` names that must be observed until a reboot).
+         */
+        internal fun parseAttemptDir(name: String): AttemptDir? {
+            val stamped = attemptName.matchEntire(name)?.groupValues?.get(1)?.toIntOrNull()
+            if (stamped != null) return AttemptDir(stamped.takeIf { it >= 0 })
+            return if (legacyAttemptName.matches(name)) AttemptDir(null) else null
+        }
+
+        internal data class AttemptDir(val stampedBoot: Int?)
+
         @Synchronized
         fun discardAbandoned(context: Context, location: String) {
             try {
                 val boot = bootCount(context)
                 if (boot < 0) return
-                val parent = File(location).toPath()
-                val root = parent.resolve(STAGING_NAME)
+                val root = File(location).toPath().resolve(STAGING_NAME)
+                if (!Files.isDirectory(root, NOFOLLOW_LINKS)) return
                 val observations = context.getSharedPreferences("clone-staging", Context.MODE_PRIVATE)
-                if (Files.isDirectory(root, NOFOLLOW_LINKS)) {
-                    Files.newDirectoryStream(root).use { entries ->
-                        for (entry in entries) {
-                            if (!Files.isDirectory(entry, NOFOLLOW_LINKS)) continue
-                            val name = entry.fileName.toString()
-                            val stampedBoot = attemptName.matchEntire(name)
-                                ?.groupValues?.get(1)?.toIntOrNull()
-                            if (stampedBoot == null && !legacyAttemptName.matches(name)) continue
-                            val key = entry.toAbsolutePath().normalize().toString()
-                            // Without a stamp, observe the directory now and wait for a reboot.
-                            val ownerBoot = stampedBoot?.takeIf { it >= 0 }
-                                ?: observations.getInt(key, boot).also {
-                                    if (!observations.contains(key)) observations.edit().putInt(key, boot).apply()
-                                }
-                            if (ownerBoot < boot) {
-                                discard(entry)
-                                if (Files.notExists(entry, NOFOLLOW_LINKS)) observations.edit().remove(key).apply()
+                val editor = observations.edit()
+                var changed = false
+                Files.newDirectoryStream(root).use { entries ->
+                    for (entry in entries) {
+                        if (!Files.isDirectory(entry, NOFOLLOW_LINKS)) continue
+                        val parsed = parseAttemptDir(entry.fileName.toString()) ?: continue
+                        val key = entry.toAbsolutePath().normalize().toString()
+                        // Without a valid stamp, observe the directory now and wait for a reboot.
+                        val ownerBoot = parsed.stampedBoot ?: if (observations.contains(key)) {
+                            observations.getInt(key, boot)
+                        } else {
+                            editor.putInt(key, boot)
+                            changed = true
+                            boot
+                        }
+                        if (ownerBoot < boot) {
+                            FileTreeCleaner.delete(entry, TAG)
+                            if (Files.notExists(entry, NOFOLLOW_LINKS) && observations.contains(key)) {
+                                editor.remove(key)
+                                changed = true
                             }
                         }
                     }
                 }
+                if (changed) editor.apply()
             } catch (_: Exception) {
                 Log.w(TAG, "Could not scan abandoned clone staging")
             }
         }
-
-        private fun discard(path: Path) {
-            try {
-                // A checkout can contain symlinks. Walk only the temporary tree itself.
-                Files.walkFileTree(path, object : SimpleFileVisitor<Path>() {
-                    override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
-                        Files.deleteIfExists(file)
-                        return FileVisitResult.CONTINUE
-                    }
-
-                    override fun postVisitDirectory(dir: Path, error: IOException?): FileVisitResult {
-                        if (error != null) throw error
-                        Files.deleteIfExists(dir)
-                        return FileVisitResult.CONTINUE
-                    }
-                })
-            } catch (_: NoSuchFileException) {
-                // Another cleanup already removed it.
-            } catch (_: Exception) {
-                Log.w(TAG, "Could not remove clone staging")
-            }
-        }
     }
 
-    private val name = url.replaceFirst(credentials, "$1")
-        .substringBefore('#').substringBefore('?').trimEnd('/', ':')
-        .substringAfterLast('/').substringAfterLast(':').removeSuffix(".git")
-    val repository = name.takeIf {
-        it.isNotEmpty() && it != "." && it != ".." && !it.equals(STAGING_NAME, ignoreCase = true) &&
-            '\\' !in it && '\u0000' !in it
-    }?.replace(invisible, "")?.let {
-        it.substring(0, it.offsetByCodePoints(0, minOf(it.codePointCount(0, it.length), 60)))
-            .ifEmpty { "repository" }
-    }
+    private val name = rawRepositoryName(url)
+    val repository = displayRepositoryName(url)
 
     var started = false // Main thread only.
     private sealed interface Decision {
@@ -193,66 +207,67 @@ internal class GitClone(
             val parent = File(location).canonicalFile.toPath()
             checkNotNull(repository)
             val target = parent.resolve(name)
-            // A prior interrupted target stays blocked as long as it exists.
-            PathAccess.forgetMissing(context)
-            if (PathAccess.isBlocked(context, target)) {
-                incompleteDestination()
-            } else if (Files.exists(target, NOFOLLOW_LINKS)) {
-                existing(target)
-            } else if (cancelled) {
-                CloneResult.Cancelled
-            } else if (!Files.isWritable(parent) || !Files.isExecutable(parent)) {
-                CloneResult.Failed("git clone failed: the projects folder does not allow creating a repository")
-            } else {
-                val stagingRoot = parent.resolve(STAGING_NAME)
-                try {
-                    Files.createDirectory(stagingRoot)
-                } catch (_: FileAlreadyExistsException) {
-                    check(Files.isDirectory(stagingRoot, NOFOLLOW_LINKS))
-                }
-                val suffix = UUID.randomUUID().toString().replace("-", "")
-                val attempt = Files.createDirectory(stagingRoot.resolve("attempt-${bootCount(context)}-$suffix"))
-                staging = attempt
-                val publicationError = checkPublication(attempt, parent)
-                val compatibility = incompatible(publicationError) && SafPaths.isOnSharedStorage(parent)
-                when {
-                    publicationError != 0 && !compatibility -> publicationFailure(publicationError)
-                    cancelled -> CloneResult.Cancelled
-                    else -> {
-                        val checkout = attempt.resolve("checkout")
-                        val outcome = runGit(context.applicationInfo, parent.toFile(), checkout, onProgress)
-                        val exit = outcome.exitCode
-                        when {
-                            exit == null -> CloneResult.Failed("git clone stopped before git reported a result")
-                            exit != 0 -> {
-                                val detail = outcome.detail
-                                if (detail.isNullOrBlank()) {
-                                    CloneResult.Failed("git clone failed with exit code $exit")
-                                } else {
-                                    Log.w(TAG, "git clone failed ($exit): $detail")
-                                    CloneResult.Failed("git clone failed: $detail")
-                                }
-                            }
-                            cancelled -> CloneResult.Cancelled
-                            compatibility -> fill(context, checkout, target)
-                            else -> publish(context, checkout, target)
-                        }
-                    }
-                }
-            }
+            executeClone(context, parent, target, onProgress) { staging = it }
         } catch (e: Exception) {
             // Neither git output nor exception text is safe to relay: it can contain the URL.
-            Log.w("GitCloneService", "Clone failed (${e.javaClass.simpleName})")
+            Log.w(TAG, "Clone failed (${e.javaClass.simpleName})")
             CloneResult.Failed("git clone failed: could not run git or prepare the destination")
         } catch (_: LinkageError) {
             CloneResult.Failed("git clone failed: atomic publication is unavailable")
         } finally {
-            staging?.let(::discard)
+            staging?.let { FileTreeCleaner.delete(it, TAG) }
         }
         return when (val outcome = decision.getAndSet(Decision.Finishing)) {
             is Decision.Cancelled -> outcome.result
             else -> result
         }
+    }
+
+    private fun executeClone(
+        context: Context,
+        parent: Path,
+        target: Path,
+        onProgress: (Double) -> Unit,
+        onStagingCreated: (Path) -> Unit,
+    ): CloneResult {
+        // A prior interrupted target stays blocked as long as it exists.
+        PathAccess.forgetMissing(context)
+        if (PathAccess.isBlocked(context, target)) return incompleteDestination()
+        if (Files.exists(target, NOFOLLOW_LINKS)) return existing(target)
+        if (cancelled) return CloneResult.Cancelled
+        if (!Files.isWritable(parent) || !Files.isExecutable(parent)) {
+            return CloneResult.Failed("git clone failed: the projects folder does not allow creating a repository")
+        }
+
+        val stagingRoot = parent.resolve(STAGING_NAME)
+        try {
+            Files.createDirectory(stagingRoot)
+        } catch (_: FileAlreadyExistsException) {
+            check(Files.isDirectory(stagingRoot, NOFOLLOW_LINKS))
+        }
+        val suffix = UUID.randomUUID().toString().replace("-", "")
+        val attempt = Files.createDirectory(stagingRoot.resolve("attempt-${bootCount(context)}-$suffix"))
+        onStagingCreated(attempt)
+
+        val publicationError = checkPublication(attempt, parent)
+        val compatibility = incompatible(publicationError) && SafPaths.isOnSharedStorage(parent)
+        if (publicationError != 0 && !compatibility) return publicationFailure(publicationError)
+        if (cancelled) return CloneResult.Cancelled
+
+        val checkout = attempt.resolve("checkout")
+        val outcome = runGit(context.applicationInfo, parent.toFile(), checkout, onProgress)
+        val exit = outcome.exitCode
+            ?: return CloneResult.Failed("git clone stopped before git reported a result")
+        if (exit != 0) {
+            val detail = outcome.detail
+            if (detail.isNullOrBlank()) {
+                return CloneResult.Failed("git clone failed with exit code $exit")
+            }
+            Log.w(TAG, "git clone failed ($exit): $detail")
+            return CloneResult.Failed("git clone failed: $detail")
+        }
+        if (cancelled) return CloneResult.Cancelled
+        return if (compatibility) fill(context, checkout, target) else publish(context, checkout, target)
     }
 
     private fun existing(target: Path): CloneResult =
@@ -275,8 +290,12 @@ internal class GitClone(
         val error = ClonePublication.move(staging, target)
         val fallback = incompatible(error) && SafPaths.isOnSharedStorage(target.parent)
         decision.updateAndGet { current ->
-            if (!fallback) Decision.Finishing
-            else (current as Decision.Moving).requestedCancellation?.let { Decision.Cancelled(it) } ?: Decision.Running
+            when {
+                !fallback -> Decision.Finishing
+                current is Decision.Moving && current.requestedCancellation != null ->
+                    Decision.Cancelled(current.requestedCancellation)
+                else -> Decision.Running
+            }
         }
         return when (error) {
             0 -> CloneResult.Ready(target.toString(), existing = false)
@@ -318,7 +337,7 @@ internal class GitClone(
         OsConstants.EINVAL, OsConstants.ENOSYS, OsConstants.EOPNOTSUPP, OsConstants.EXDEV ->
             CloneResult.Failed("git clone failed: this storage does not support publishing without overwriting")
         else -> {
-            Log.w("GitCloneService", "Atomic clone publication failed (errno $error)")
+            Log.w(TAG, "Atomic clone publication failed (errno $error)")
             CloneResult.Failed("git clone failed: could not publish the cloned directory safely")
         }
     }
@@ -364,26 +383,16 @@ internal class GitClone(
                 }
             }
             git.errorStream.bufferedReader().use { reader ->
-                val line = StringBuilder()
+                val line = StringBuilder(256)
                 var lastPercent = 0
                 while (true) {
                     val char = reader.read()
                     if (char == -1 || char == '\r'.code || char == '\n'.code) {
-                        val text = line.toString()
-                        inspect(text)
-                        val match = phase.find(line)
-                        if (match != null) {
-                            val fraction = match.groupValues[2].toInt().coerceAtMost(100) / 100.0
-                            val value = when (match.groupValues[1]) {
-                                "Compressing objects" -> fraction * 0.10
-                                "Resolving deltas" -> 0.90 + fraction * 0.10
-                                else -> 0.10 + fraction * 0.80
-                            }
-                            val percent = (value * 100).roundToInt().coerceAtMost(99)
-                            if (percent > lastPercent) {
-                                lastPercent = percent
-                                progress(percent / 100.0)
-                            }
+                        inspect(line.toString())
+                        val percent = parseProgressPercent(line)
+                        if (percent != null && percent > lastPercent) {
+                            lastPercent = percent
+                            progress(percent / 100.0)
                         }
                         line.setLength(0)
                         if (char == -1) break
@@ -400,7 +409,6 @@ internal class GitClone(
         } finally {
             closeControl()
             git.waitFor()
-            git.inputStream.close()
         }
     }
 }
