@@ -26,6 +26,14 @@
             android:foregroundServiceType="dataSync"
             android:stopWithTask="false"
         />
+        <!-- Kept alive across task removal only long enough for onTaskRemoved
+             to cancel the copy and remove its staging tree. -->
+        <service
+            android:name=".FolderImportService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync"
+            android:stopWithTask="false"
+        />
         <activity
             android:name=".MainActivity"
             android:exported="true"

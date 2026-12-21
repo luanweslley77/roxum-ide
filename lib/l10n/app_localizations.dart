@@ -887,6 +887,30 @@ abstract class AppLocalizations {
   /// **'Repository cloned: {name}'**
   String cloneCompleted(String name);
 
+  /// No description provided for @importingFolder.
+  ///
+  /// In en, this message translates to:
+  /// **'Importing folder...'**
+  String get importingFolder;
+
+  /// No description provided for @importingFolderBytes.
+  ///
+  /// In en, this message translates to:
+  /// **'Importing folder... {size} · {items} items'**
+  String importingFolderBytes(String size, int items);
+
+  /// No description provided for @folderImportCancelled.
+  ///
+  /// In en, this message translates to:
+  /// **'Folder import cancelled'**
+  String get folderImportCancelled;
+
+  /// No description provided for @folderImported.
+  ///
+  /// In en, this message translates to:
+  /// **'Folder imported'**
+  String get folderImported;
+
   /// No description provided for @openAction.
   ///
   /// In en, this message translates to:

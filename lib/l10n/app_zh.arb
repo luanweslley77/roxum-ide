@@ -207,5 +207,9 @@
   "turnOnNotifications": "开启",
   "cloneCancelled": "克隆已取消",
   "cloneCompleted": "仓库已克隆：{name}",
+  "importingFolder": "正在导入文件夹...",
+  "importingFolderBytes": "正在导入文件夹... {size} · {items} 项",
+  "folderImportCancelled": "文件夹导入已取消",
+  "folderImported": "文件夹已导入",
   "openAction": "打开"
 }

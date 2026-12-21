@@ -448,5 +448,19 @@ class AppLocalizationsPt extends AppLocalizations {
   }
 
   @override
+  String get importingFolder => 'Importando pasta...';
+
+  @override
+  String importingFolderBytes(String size, int items) {
+    return 'Importando pasta... $size · $items itens';
+  }
+
+  @override
+  String get folderImportCancelled => 'Importação de pasta cancelada';
+
+  @override
+  String get folderImported => 'Pasta importada';
+
+  @override
   String get openAction => 'Abrir';
 }

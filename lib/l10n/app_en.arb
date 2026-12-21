@@ -221,5 +221,19 @@
       }
     }
   },
+  "importingFolder": "Importing folder...",
+  "importingFolderBytes": "Importing folder... {size} · {items} items",
+  "@importingFolderBytes": {
+    "placeholders": {
+      "size": {
+        "type": "String"
+      },
+      "items": {
+        "type": "int"
+      }
+    }
+  },
+  "folderImportCancelled": "Folder import cancelled",
+  "folderImported": "Folder imported",
   "openAction": "Open"
 }

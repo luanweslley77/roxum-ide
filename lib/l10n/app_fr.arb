@@ -207,5 +207,9 @@
   "turnOnNotifications": "Activer",
   "cloneCancelled": "Clone annulé",
   "cloneCompleted": "Dépôt cloné : {name}",
+  "importingFolder": "Importation du dossier...",
+  "importingFolderBytes": "Importation du dossier... {size} · {items} éléments",
+  "folderImportCancelled": "Importation du dossier annulée",
+  "folderImported": "Dossier importé",
   "openAction": "Ouvrir"
 }

@@ -12,6 +12,7 @@ import 'ui/pages/start_screen.dart';
 import 'ui/widgets/system_edge_gesture_guard.dart';
 import 'utils/path_access.dart';
 import 'utils/functions.dart';
+import 'utils/folder_import.dart';
 import 'utils/git_clone.dart';
 import 'utils/themes.dart';
 import 'terminal/terminal.dart';
@@ -21,6 +22,7 @@ Future<void> main() async {
   await migrateSharedStorageRoots();
   if (defaultTargetPlatform == TargetPlatform.android) {
     PathAccess.registerHiddenSegment(cloneStagingDirectoryName);
+    PathAccess.registerHiddenPrefix(folderImportStagingPrefix);
     await PathAccess.watchVisibility();
     unawaited(GitClone.discardAbandoned(projectDir));
   }
